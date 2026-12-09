@@ -9,11 +9,18 @@
 
 namespace city_tsp {
 
-/// Undirected weighted graph backed by a dense adjacency matrix.
+/// One adjacency-list entry. Lists are kept sorted by `to`, which makes
+/// weight lookups and edge insertion O(log degree).
+struct Edge {
+    std::uint32_t to = 0;
+    Weight weight = INF;
+};
+
+/// Undirected weighted sparse graph.
 ///
-/// The matrix is the single source of truth for jump energy: missing channels
-/// hold INF. Node roles are stored alongside the matrix so the routing map can
-/// classify satellites, planets and relay gates once, at map build time.
+/// The benchmark galaxy has 10 000 nodes. A dense 10 000 x 10 000 matrix would
+/// cost ~400 MiB and make neighbour scans quadratic, so the graph stores sorted
+/// adjacency lists while preserving the same public API.
 class Graph {
 public:
     explicit Graph(std::vector<std::string> names);
@@ -23,9 +30,9 @@ public:
     [[nodiscard]] Weight weight(std::uint32_t a, std::uint32_t b) const;
     [[nodiscard]] bool has_edge(std::uint32_t a, std::uint32_t b) const noexcept;
     [[nodiscard]] std::uint32_t degree(std::uint32_t v) const;
+    [[nodiscard]] const std::vector<Edge>& edges(std::uint32_t v) const;
     [[nodiscard]] std::vector<std::uint32_t> neighbors(std::uint32_t v) const;
     [[nodiscard]] bool connected() const;
-    [[nodiscard]] const std::vector<std::vector<Weight>>& matrix() const noexcept;
 
     [[nodiscard]] NodeKind kind(std::uint32_t v) const;
     void set_kind(std::uint32_t v, NodeKind kind);
@@ -36,7 +43,7 @@ private:
     void require_vertex(std::uint32_t v) const;
 
     std::vector<std::string> names_;
-    std::vector<std::vector<Weight>> matrix_;
+    std::vector<std::vector<Edge>> adjacency_;
     std::vector<NodeKind> kinds_;
 };
 

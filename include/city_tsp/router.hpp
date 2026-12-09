@@ -15,6 +15,7 @@ struct RouteStats {
     std::size_t expanded_nodes = 0;
     std::size_t forward_expansions = 0;
     std::size_t backward_expansions = 0;
+    std::size_t nodes_ignored = 0;
     std::size_t systems_woken = 0;
     std::size_t systems_pruned = 0;
     std::size_t systems_paused = 0;

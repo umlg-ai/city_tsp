@@ -139,8 +139,24 @@ struct GEntryGreater {
     }
 };
 
+struct SystemEntry {
+    std::uint64_t f = 0;
+    std::size_t system = 0;
+};
+
+struct SystemEntryGreater {
+    bool operator()(const SystemEntry& a, const SystemEntry& b) const noexcept {
+        if (a.f != b.f) {
+            return a.f > b.f;
+        }
+        return a.system > b.system;
+    }
+};
+
 using SystemQueue =
     std::priority_queue<QueueEntry, std::vector<QueueEntry>, QueueEntryGreater>;
+using SystemFHeap =
+    std::priority_queue<SystemEntry, std::vector<SystemEntry>, SystemEntryGreater>;
 
 struct WaveEvent {
     enum class Kind : std::uint8_t { Expanded, Paused };
@@ -161,6 +177,10 @@ struct WaveContext {
     std::uint32_t origin = 0; ///< heuristic target (B for forward, A for backward)
     std::uint64_t upper_bound = INF_COST;
 
+    /// Precomputed h(node) = ALT bound from node to `origin`. The router fills
+    /// this once per query so each relaxation is O(1) instead of O(landmarks).
+    const std::vector<std::uint64_t>* heuristic_table = nullptr;
+
     std::vector<std::uint64_t> g;
     std::vector<std::uint32_t> parent;
     std::vector<std::uint8_t> closed;
@@ -168,6 +188,11 @@ struct WaveContext {
     std::vector<std::uint8_t> ignored_system;
     std::vector<SystemActivity> activity;
     std::vector<SystemQueue> queues;
+    /// Non-ignored systems. The coordinator scans only these queues instead of
+    /// all solar systems on every decision.
+    std::vector<std::size_t> visible_systems;
+    /// Lazy global heap of the best f value of every system queue.
+    SystemFHeap system_f;
     std::priority_queue<GEntry, std::vector<GEntry>, GEntryGreater> open_by_g;
     std::size_t expansions = 0;
     std::size_t wakes = 0;
@@ -175,6 +200,7 @@ struct WaveContext {
     [[nodiscard]] std::uint64_t heuristic(std::uint32_t node) const;
     void push(std::uint32_t node, std::uint64_t g_value);
     void clean();
+    void clean_system(std::size_t system);
     [[nodiscard]] std::uint64_t min_f();
     [[nodiscard]] std::uint64_t min_g();
     [[nodiscard]] bool has_open();

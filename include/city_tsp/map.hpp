@@ -50,8 +50,20 @@ public:
     [[nodiscard]] std::size_t gate_count() const noexcept { return gates_.size(); }
     [[nodiscard]] const std::vector<std::uint32_t>& gates() const noexcept { return gates_; }
     [[nodiscard]] std::optional<std::size_t> gate_index(std::uint32_t node) const;
+
+    /// Evenly spread subset of gate indices used as ALT landmarks by the router.
+    /// The full per-gate distance tables are still precomputed; using a bounded
+    /// landmark set keeps per-query heuristic evaluation cheap on large maps.
+    [[nodiscard]] std::size_t landmark_count() const noexcept {
+        return landmark_gates_.size();
+    }
+    [[nodiscard]] std::size_t landmark_gate(std::size_t landmark) const noexcept {
+        return landmark_gates_[landmark];
+    }
     [[nodiscard]] std::uint64_t gate_distance(std::size_t gate_index,
                                               std::uint32_t node) const;
+    [[nodiscard]] const std::vector<std::uint64_t>& gate_distances(
+        std::size_t gate_index) const;
 
     [[nodiscard]] std::uint64_t local_distance(std::uint32_t a, std::uint32_t b) const;
     [[nodiscard]] std::vector<std::uint32_t> local_path(std::uint32_t a,
@@ -70,6 +82,7 @@ private:
     std::vector<std::int32_t> gate_index_;
     std::vector<SolarSystemInfo> systems_;
     std::vector<std::uint32_t> gates_;
+    std::vector<std::size_t> landmark_gates_;
     std::vector<std::vector<std::uint64_t>> gate_dist_;
 };
 

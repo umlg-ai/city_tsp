@@ -9,11 +9,15 @@
 namespace city_tsp {
 
 std::uint64_t WaveContext::heuristic(std::uint32_t node) const {
+    if (heuristic_table != nullptr) {
+        return (*heuristic_table)[node];
+    }
     if (map == nullptr) {
         return 0;
     }
     std::uint64_t best = 0;
-    for (std::size_t gi = 0; gi < map->gate_count(); ++gi) {
+    for (std::size_t li = 0; li < map->landmark_count(); ++li) {
+        const std::size_t gi = map->landmark_gate(li);
         const std::uint64_t origin_distance = map->gate_distance(gi, origin);
         const std::uint64_t node_distance = map->gate_distance(gi, node);
         if (origin_distance == INF_COST || node_distance == INF_COST) {
@@ -47,19 +51,22 @@ void WaveContext::push(std::uint32_t node, std::uint64_t g_value) {
         return;
     }
     queues[*system_id].push(QueueEntry{f, g_value, node});
+    system_f.push(SystemEntry{f, *system_id});
     open_by_g.push(GEntry{g_value, node});
 }
 
-void WaveContext::clean() {
-    for (SystemQueue& queue : queues) {
-        while (!queue.empty()) {
-            const QueueEntry& top = queue.top();
-            if (top.g == g[top.node] && closed[top.node] == 0U) {
-                break;
-            }
-            queue.pop();
+void WaveContext::clean_system(std::size_t sid) {
+    SystemQueue& queue = queues[sid];
+    while (!queue.empty()) {
+        const QueueEntry& top = queue.top();
+        if (top.g == g[top.node] && closed[top.node] == 0U) {
+            break;
         }
+        queue.pop();
     }
+}
+
+void WaveContext::clean() {
     while (!open_by_g.empty()) {
         const GEntry& top = open_by_g.top();
         if (top.g == g[top.node] && closed[top.node] == 0U) {
@@ -70,14 +77,20 @@ void WaveContext::clean() {
 }
 
 std::uint64_t WaveContext::min_f() {
-    clean();
-    std::uint64_t best = INF_COST;
-    for (const SystemQueue& queue : queues) {
-        if (!queue.empty()) {
-            best = std::min(best, queue.top().f);
+    while (!system_f.empty()) {
+        const SystemEntry entry = system_f.top();
+        clean_system(entry.system);
+        if (queues[entry.system].empty()) {
+            system_f.pop();
+            continue;
         }
+        if (queues[entry.system].top().f != entry.f) {
+            system_f.pop();
+            continue;
+        }
+        return entry.f;
     }
-    return best;
+    return INF_COST;
 }
 
 std::uint64_t WaveContext::min_g() {
@@ -123,7 +136,8 @@ Generator<WaveEvent> wave_coro(WaveContext& context, std::size_t system) {
         context.activity[system] = SystemActivity::Active;
         ++context.expansions;
 
-        for (const std::uint32_t neighbour : context.graph->neighbors(entry.node)) {
+        for (const Edge& edge : context.graph->edges(entry.node)) {
+            const std::uint32_t neighbour = edge.to;
             if (context.map->is_satellite(neighbour)) {
                 continue;
             }
@@ -134,7 +148,7 @@ Generator<WaveEvent> wave_coro(WaveContext& context, std::size_t system) {
             if (!neighbour_system || context.ignored_system[*neighbour_system] != 0U) {
                 continue;
             }
-            const Weight weight = context.graph->weight(entry.node, neighbour);
+            const Weight weight = edge.weight;
             if (weight == INF) {
                 continue;
             }

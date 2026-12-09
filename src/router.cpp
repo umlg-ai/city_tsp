@@ -21,23 +21,6 @@ namespace {
     return a + b;
 }
 
-/// ALT triangle-inequality lower bound between two nodes.
-[[nodiscard]] std::uint64_t alt_lower_bound(const RoutingMap& map,
-                                            std::uint32_t a,
-                                            std::uint32_t b) {
-    std::uint64_t best = 0;
-    for (std::size_t gi = 0; gi < map.gate_count(); ++gi) {
-        const std::uint64_t da = map.gate_distance(gi, a);
-        const std::uint64_t db = map.gate_distance(gi, b);
-        if (da == INF_COST || db == INF_COST) {
-            continue;
-        }
-        const std::uint64_t diff = da > db ? da - db : db - da;
-        best = std::max(best, diff);
-    }
-    return best;
-}
-
 [[nodiscard]] std::uint64_t path_energy(const Graph& graph,
                                         const std::vector<std::uint32_t>& path) {
     std::uint64_t total = 0;
@@ -51,21 +34,25 @@ namespace {
     return total;
 }
 
-[[nodiscard]] std::size_t pick_system(WaveContext& context) {
-    context.clean();
-    std::uint64_t best = INF_COST;
-    std::size_t chosen = context.queues.size();
-    for (std::size_t sid = 0; sid < context.queues.size(); ++sid) {
-        const SystemQueue& queue = context.queues[sid];
+[[nodiscard]] std::size_t pick_system(WaveContext& context,
+                                      std::uint64_t& top_f) {
+    top_f = INF_COST;
+    while (!context.system_f.empty()) {
+        const SystemEntry entry = context.system_f.top();
+        context.clean_system(entry.system);
+        const SystemQueue& queue = context.queues[entry.system];
         if (queue.empty()) {
+            context.system_f.pop();
             continue;
         }
-        if (queue.top().f < best) {
-            best = queue.top().f;
-            chosen = sid;
+        if (queue.top().f != entry.f) {
+            context.system_f.pop();
+            continue;
         }
+        top_f = entry.f;
+        return entry.system;
     }
-    return chosen;
+    return context.queues.size();
 }
 
 struct ResumeOutcome {
@@ -208,6 +195,47 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 finalise_path(std::move(path), local);
                 return result;
             }
+
+            // With several gateways an external shortcut may be cheaper. Any
+            // optimal path that leaves and re-enters must use two distinct
+            // gateways: leaving and returning through the same gateway would
+            // contain a removable positive cycle. The exact gate-to-gate
+            // distance tables therefore give a lower bound for every possible
+            // detour. If the cheapest of those bounds already meets the local
+            // distance, the local path is provably optimal.
+            std::uint64_t external_lower = INF_COST;
+            for (const std::size_t gate_a : local_info.gate_indices) {
+                const std::uint32_t node_a = map_.gates()[gate_a];
+                const std::uint64_t start_to_a = map_.local_distance(start, node_a);
+                if (start_to_a == INF_COST) {
+                    continue;
+                }
+                for (const std::size_t gate_b : local_info.gate_indices) {
+                    if (gate_a == gate_b) {
+                        continue;
+                    }
+                    const std::uint32_t node_b = map_.gates()[gate_b];
+                    const std::uint64_t between = map_.gate_distance(gate_a, node_b);
+                    const std::uint64_t b_to_target =
+                        map_.local_distance(node_b, target);
+                    if (between == INF_COST || b_to_target == INF_COST) {
+                        continue;
+                    }
+                    external_lower = std::min(
+                        external_lower,
+                        sat_add(sat_add(start_to_a, between), b_to_target));
+                }
+            }
+            if (external_lower >= local) {
+                mark_same_system_activity(result.forward_systems, *start_system);
+                mark_same_system_activity(result.backward_systems, *start_system);
+                result.stats.same_system = true;
+                result.stats.systems_pruned =
+                    system_count == 0U ? 0U : system_count - 1U;
+                finalise_path(std::move(path), local);
+                return result;
+            }
+
             same_system_fallback = local;
             same_system_path = std::move(path);
         }
@@ -242,32 +270,143 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         // 4. Mark nodes and whole systems that cannot belong to a corridor no
         //    longer than the direct-flight upper bound. Ignored systems are
         //    never woken by the wave coroutines.
+        //
+        //    Whole systems are screened first with a conservative bound that
+        //    only needs each system's own local distance table. Exact ALT
+        //    bounds are then materialised for the small set of surviving
+        //    systems, so per-query work does not scan every node against every
+        //    landmark.
+        std::vector<std::uint64_t> h_from_target(n, 0);
+        std::vector<std::uint64_t> h_from_start(n, 0);
         std::vector<std::uint8_t> ignored_node(n, 0);
         std::vector<std::uint8_t> ignored_system(system_count, 0);
-        for (std::uint32_t node = 0; node < static_cast<std::uint32_t>(n); ++node) {
-            if (map_.is_satellite(node) || node == start || node == target) {
-                continue;
-            }
-            const std::uint64_t lower_a = alt_lower_bound(map_, start, node);
-            const std::uint64_t lower_b = alt_lower_bound(map_, target, node);
-            if (sat_add(lower_a, lower_b) > upper_bound) {
-                ignored_node[node] = 1;
-            }
-        }
-
+        std::size_t nodes_ignored = 0;
         std::size_t pruned_systems = 0;
-        for (std::size_t sid = 0; sid < system_count; ++sid) {
-            const SolarSystemInfo& info = map_.system(sid);
-            bool all_ignored = true;
-            for (const std::uint32_t node : info.nodes) {
-                if (ignored_node[node] == 0U) {
-                    all_ignored = false;
-                    break;
+
+        struct GateBound {
+            std::size_t position = 0;
+            std::uint64_t base = 0;
+        };
+        std::vector<GateBound> gate_bounds;
+        gate_bounds.reserve(8);
+
+        const auto can_ignore_system = [&](const SolarSystemInfo& info) {
+            if (info.gates.empty()) {
+                return false;
+            }
+            gate_bounds.clear();
+            const std::size_t gate_begin = info.nodes.size() - info.gates.size();
+            for (std::size_t g_pos = gate_begin; g_pos < info.nodes.size(); ++g_pos) {
+                const auto gate = map_.gate_index(info.nodes[g_pos]);
+                if (!gate) {
+                    continue;
+                }
+                const std::uint64_t da = map_.gate_distance(*gate, start);
+                const std::uint64_t db = map_.gate_distance(*gate, target);
+                if (da == INF_COST || db == INF_COST) {
+                    continue;
+                }
+                gate_bounds.push_back(GateBound{g_pos, sat_add(da, db)});
+            }
+            if (gate_bounds.empty()) {
+                return false;
+            }
+            for (std::size_t u_pos = 0; u_pos < info.nodes.size(); ++u_pos) {
+                std::uint64_t best = 0;
+                for (const GateBound& gate : gate_bounds) {
+                    const std::uint64_t local = info.dist[gate.position][u_pos];
+                    if (local == INF_COST) {
+                        continue;
+                    }
+                    const std::uint64_t penalty = sat_add(local, local);
+                    if (gate.base != INF_COST && gate.base > penalty) {
+                        best = std::max(best, gate.base - penalty);
+                    }
+                }
+                if (best <= upper_bound) {
+                    return false;
                 }
             }
-            if (all_ignored && sid != *start_system && sid != *target_system) {
+            return true;
+        };
+
+        struct LandmarkBound {
+            const std::vector<std::uint64_t>* row = nullptr;
+            std::uint64_t from_start = 0;
+            std::uint64_t from_target = 0;
+        };
+        std::vector<LandmarkBound> landmarks;
+        landmarks.reserve(map_.landmark_count());
+        for (std::size_t li = 0; li < map_.landmark_count(); ++li) {
+            const std::size_t gi = map_.landmark_gate(li);
+            const std::uint64_t da = map_.gate_distance(gi, start);
+            const std::uint64_t db = map_.gate_distance(gi, target);
+            if (da == INF_COST || db == INF_COST) {
+                continue;
+            }
+            landmarks.push_back(LandmarkBound{&map_.gate_distances(gi), da, db});
+        }
+
+        for (std::size_t sid = 0; sid < system_count; ++sid) {
+            const SolarSystemInfo& info = map_.system(sid);
+            if (sid != *start_system && sid != *target_system &&
+                can_ignore_system(info)) {
+                for (const std::uint32_t node : info.nodes) {
+                    ignored_node[node] = 1;
+                    ++nodes_ignored;
+                }
                 ignored_system[sid] = 1;
                 ++pruned_systems;
+                continue;
+            }
+
+            for (const std::uint32_t node : info.nodes) {
+                std::uint64_t best_start = 0;
+                std::uint64_t best_target = 0;
+                for (const LandmarkBound& landmark : landmarks) {
+                    const std::uint64_t d = (*landmark.row)[node];
+                    if (d == INF_COST) {
+                        continue;
+                    }
+                    const std::uint64_t diff_start =
+                        landmark.from_start > d ? landmark.from_start - d
+                                                : d - landmark.from_start;
+                    const std::uint64_t diff_target =
+                        landmark.from_target > d ? landmark.from_target - d
+                                                 : d - landmark.from_target;
+                    best_start = std::max(best_start, diff_start);
+                    best_target = std::max(best_target, diff_target);
+                }
+                h_from_start[node] = best_start;
+                h_from_target[node] = best_target;
+                if (node != start && node != target &&
+                    sat_add(best_start, best_target) > upper_bound) {
+                    ignored_node[node] = 1;
+                    ++nodes_ignored;
+                }
+            }
+
+            if (sid != *start_system && sid != *target_system) {
+                bool all_pruned = true;
+                for (const std::uint32_t node : info.nodes) {
+                    if (ignored_node[node] == 0U) {
+                        all_pruned = false;
+                        break;
+                    }
+                }
+                if (all_pruned) {
+                    ignored_system[sid] = 1;
+                    ++pruned_systems;
+                }
+            }
+        }
+        result.stats.nodes_ignored = nodes_ignored;
+
+        std::vector<std::size_t> visible_systems;
+        visible_systems.reserve(system_count);
+        for (std::size_t sid = 0; sid < system_count; ++sid) {
+            if (ignored_system[sid] == 0U) {
+                visible_systems.push_back(sid);
             }
         }
 
@@ -277,6 +416,7 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         forward.map = &map_;
         forward.origin = target;
         forward.upper_bound = upper_bound;
+        forward.heuristic_table = &h_from_target;
         forward.g.assign(n, INF_COST);
         forward.parent.assign(n, NO_NODE);
         forward.closed.assign(n, 0);
@@ -284,6 +424,7 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         forward.ignored_system = ignored_system;
         forward.activity.assign(system_count, SystemActivity::Unvisited);
         forward.queues.resize(system_count);
+        forward.visible_systems = visible_systems;
 
         WaveContext backward;
         backward.direction = WaveDirection::Backward;
@@ -291,6 +432,7 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         backward.map = &map_;
         backward.origin = start;
         backward.upper_bound = upper_bound;
+        backward.heuristic_table = &h_from_start;
         backward.g.assign(n, INF_COST);
         backward.parent.assign(n, NO_NODE);
         backward.closed.assign(n, 0);
@@ -298,6 +440,7 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         backward.ignored_system = ignored_system;
         backward.activity.assign(system_count, SystemActivity::Unvisited);
         backward.queues.resize(system_count);
+        backward.visible_systems = visible_systems;
 
         for (std::size_t sid = 0; sid < system_count; ++sid) {
             if (ignored_system[sid] != 0U) {
@@ -318,52 +461,50 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
 
         std::vector<std::optional<Generator<WaveEvent>>> forward_generators(system_count);
         std::vector<std::optional<Generator<WaveEvent>>> backward_generators(system_count);
-        for (std::size_t sid = 0; sid < system_count; ++sid) {
-            if (ignored_system[sid] == 0U) {
-                forward_generators[sid].emplace(wave_coro(forward, sid));
-                backward_generators[sid].emplace(wave_coro(backward, sid));
-            }
+        for (const std::size_t sid : visible_systems) {
+            forward_generators[sid].emplace(wave_coro(forward, sid));
+            backward_generators[sid].emplace(wave_coro(backward, sid));
         }
 
         std::uint64_t mu = INF_COST;
         std::uint32_t meeting = NO_NODE;
         std::size_t meeting_updates = 0;
 
-        const auto scan_meetings = [&]() {
-            for (std::uint32_t node = 0; node < static_cast<std::uint32_t>(n); ++node) {
-                if (forward.g[node] == INF_COST || backward.g[node] == INF_COST) {
-                    continue;
-                }
-                const std::uint64_t candidate = sat_add(forward.g[node], backward.g[node]);
-                if (candidate < mu) {
-                    mu = candidate;
-                    meeting = node;
-                    ++meeting_updates;
-                }
+        const auto update_meeting = [&](std::uint32_t node) {
+            if (forward.g[node] == INF_COST || backward.g[node] == INF_COST) {
+                return;
+            }
+            const std::uint64_t candidate = sat_add(forward.g[node], backward.g[node]);
+            if (candidate < mu) {
+                mu = candidate;
+                meeting = node;
+                ++meeting_updates;
             }
         };
 
         // Start every non-ignored coroutine. Systems without work stop in
         // co_await (Paused); the source and target systems emit one expansion.
-        for (std::size_t sid = 0; sid < system_count; ++sid) {
+        for (const std::size_t sid : visible_systems) {
             if (forward_generators[sid]) {
                 const ResumeOutcome outcome = resume_wave(*forward_generators[sid]);
                 if (outcome.yielded) {
-                    scan_meetings();
+                    update_meeting(outcome.event.node);
                 }
             }
             if (backward_generators[sid]) {
                 const ResumeOutcome outcome = resume_wave(*backward_generators[sid]);
                 if (outcome.yielded) {
-                    scan_meetings();
+                    update_meeting(outcome.event.node);
                 }
             }
         }
 
         bool prefer_forward = true;
         for (;;) {
-            const std::uint64_t top_forward = forward.min_f();
-            const std::uint64_t top_backward = backward.min_f();
+            std::uint64_t top_forward = INF_COST;
+            std::uint64_t top_backward = INF_COST;
+            const std::size_t sid_forward = pick_system(forward, top_forward);
+            const std::size_t sid_backward = pick_system(backward, top_backward);
             const bool forward_open = forward.has_open();
             const bool backward_open = backward.has_open();
 
@@ -399,15 +540,14 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 go_forward = top_forward < top_backward;
             }
 
-            WaveContext& context = go_forward ? forward : backward;
             auto& generators = go_forward ? forward_generators : backward_generators;
-            const std::size_t sid = pick_system(context);
+            const std::size_t sid = go_forward ? sid_forward : sid_backward;
             if (sid >= system_count || !generators[sid]) {
                 break;
             }
             const ResumeOutcome outcome = resume_wave(*generators[sid]);
             if (outcome.yielded) {
-                scan_meetings();
+                update_meeting(outcome.event.node);
             }
         }
 

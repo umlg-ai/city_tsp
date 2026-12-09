@@ -54,8 +54,7 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
             throw std::invalid_argument("routing map: a satellite must have degree 1");
         }
         if (graph.degree(v) == 1U) {
-            const std::vector<std::uint32_t> neighbours = graph.neighbors(v);
-            const std::uint32_t host = neighbours.front();
+            const std::uint32_t host = graph.edges(v).front().to;
             if (graph.kind(v) == NodeKind::Satellite || graph.degree(host) > 1U) {
                 map.satellite_[v] = 1;
                 map.satellite_host_[v] = host;
@@ -68,6 +67,20 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
     }
     for (std::size_t gi = 0; gi < map.gates_.size(); ++gi) {
         map.gate_index_[map.gates_[gi]] = static_cast<std::int32_t>(gi);
+    }
+
+    // A bounded, evenly spread landmark set keeps the per-query ALT
+    // evaluation O(nodes * landmarks) instead of O(nodes * gates). Each
+    // landmark sits in the middle of its bucket so a single landmark still
+    // behaves like a central reference point. The full gate distance tables
+    // remain available for local pruning decisions.
+    constexpr std::size_t kMaxLandmarks = 1;
+    const std::size_t landmark_total = std::min(map.gates_.size(), kMaxLandmarks);
+    map.landmark_gates_.reserve(landmark_total);
+    for (std::size_t k = 0; k < landmark_total; ++k) {
+        const std::size_t gate = ((2U * k + 1U) * map.gates_.size()) /
+                                 (2U * landmark_total);
+        map.landmark_gates_.push_back(gate);
     }
 
     // 2. Connected components of ordinary planets (gates are excluded so a
@@ -87,7 +100,8 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
             const std::uint32_t v = stack.back();
             stack.pop_back();
             planet_components.back().push_back(v);
-            for (const std::uint32_t u : graph.neighbors(v)) {
+            for (const Edge& edge : graph.edges(v)) {
+                const std::uint32_t u = edge.to;
                 if (map.satellite_[u] != 0U || gate_flag[u] != 0U) {
                     continue;
                 }
@@ -107,7 +121,8 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
     std::vector<std::vector<std::uint32_t>> gates_by_component(planet_components.size());
     for (const std::uint32_t gate : map.gates_) {
         std::int32_t assigned = -1;
-        for (const std::uint32_t u : graph.neighbors(gate)) {
+        for (const Edge& edge : graph.edges(gate)) {
+            const std::uint32_t u = edge.to;
             if (map.satellite_[u] != 0U || gate_flag[u] != 0U) {
                 continue;
             }
@@ -176,12 +191,13 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
                     continue;
                 }
                 const std::uint32_t u = info.nodes[index];
-                for (const std::uint32_t v : graph.neighbors(u)) {
+                for (const Edge& edge : graph.edges(u)) {
+                    const std::uint32_t v = edge.to;
                     const std::int32_t pos = map.local_pos_[v];
                     if (pos < 0 || map.system_of_[v] != static_cast<std::int32_t>(sid)) {
                         continue;
                     }
-                    const Weight w = graph.weight(u, v);
+                    const Weight w = edge.weight;
                     if (w == INF) {
                         continue;
                     }
@@ -227,11 +243,12 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
             if (d != dist[u]) {
                 continue;
             }
-            for (const std::uint32_t v : graph.neighbors(u)) {
+            for (const Edge& edge : graph.edges(u)) {
+                const std::uint32_t v = edge.to;
                 if (map.satellite_[v] != 0U) {
                     continue;
                 }
-                const Weight w = graph.weight(u, v);
+                const Weight w = edge.weight;
                 if (w == INF) {
                     continue;
                 }
@@ -304,6 +321,14 @@ std::uint64_t RoutingMap::gate_distance(std::size_t index, std::uint32_t node) c
         return kInf;
     }
     return gate_dist_[index][node];
+}
+
+const std::vector<std::uint64_t>& RoutingMap::gate_distances(
+    std::size_t index) const {
+    if (index >= gate_dist_.size()) {
+        throw std::out_of_range("routing map: gate index is out of range");
+    }
+    return gate_dist_[index];
 }
 
 std::uint64_t RoutingMap::local_distance(std::uint32_t a, std::uint32_t b) const {

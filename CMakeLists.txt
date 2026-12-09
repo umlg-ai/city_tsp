@@ -35,6 +35,12 @@ target_include_directories(city_tsp PUBLIC
 add_executable(city_tsp_demo src/main.cpp)
 target_link_libraries(city_tsp_demo PRIVATE city_tsp)
 
+add_executable(city_tsp_bench bench/bench_main.cpp)
+target_link_libraries(city_tsp_bench PRIVATE city_tsp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(city_tsp_bench PRIVATE $<$<CONFIG:Release>:-O3>)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(city_tsp_tests tests/test_main.cpp)
