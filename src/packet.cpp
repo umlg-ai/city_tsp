@@ -9,9 +9,7 @@ namespace city_tsp {
 namespace {
 
 constexpr std::string_view kMagic = "CTS1";
-constexpr std::uint64_t kMaxChildren = 1'000'000;
 constexpr std::uint64_t kMaxLabel = 1'000'000;
-constexpr int kMaxDepth = 256;
 
 void append_varint(std::string& out, std::uint64_t value) {
     while (value >= 0x80U) {
@@ -37,18 +35,19 @@ public:
 
     std::uint64_t varint() {
         std::uint64_t value = 0;
-        unsigned shift = 0;
-        for (;;) {
+        for (unsigned index = 0; index < 10U; ++index) {
             const std::uint8_t byte = u8();
-            value |= static_cast<std::uint64_t>(byte & 0x7FU) << shift;
+            // The tenth byte may only contribute the single top bit of a
+            // uint64_t. Anything larger (or a continuation bit) overflows.
+            if (index == 9U && (byte & 0x7FU) > 1U) {
+                throw std::runtime_error("packet: varint overflow");
+            }
+            value |= static_cast<std::uint64_t>(byte & 0x7FU) << (index * 7U);
             if ((byte & 0x80U) == 0U) {
                 return value;
             }
-            shift += 7U;
-            if (shift >= 64U) {
-                throw std::runtime_error("packet: varint overflow");
-            }
         }
+        throw std::runtime_error("packet: varint is too long");
     }
 
     std::string_view bytes(std::size_t count) {
@@ -81,48 +80,102 @@ void encode_node(std::string& out, const RouteNode& node) {
     }
 }
 
-RouteNode decode_node(Reader& reader, int depth) {
-    if (depth > kMaxDepth) {
-        throw std::runtime_error("packet: nesting is too deep");
-    }
+struct Frame {
+    RouteNode node;
+    std::uint64_t remaining = 0;
+};
 
-    const std::uint8_t tag = reader.u8();
-    if (tag == 'C') {
-        const std::uint64_t id = reader.varint();
-        if (id > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::runtime_error("packet: city id overflow");
+void attach_node(std::vector<RouteNode>& top,
+                 std::vector<Frame>& stack,
+                 RouteNode node) {
+    for (;;) {
+        if (stack.empty()) {
+            top.push_back(std::move(node));
+            return;
         }
-        return RouteNode::make_city(static_cast<std::uint32_t>(id));
+        Frame& parent = stack.back();
+        parent.node.children.push_back(std::move(node));
+        if (parent.remaining == 0U) {
+            throw std::runtime_error("packet: child count underflow");
+        }
+        --parent.remaining;
+        if (parent.remaining != 0U) {
+            return;
+        }
+        node = std::move(parent.node);
+        stack.pop_back();
     }
-    if (tag != 'M') {
-        throw std::runtime_error("packet: unknown node tag");
-    }
-
-    const std::uint64_t label_size = reader.varint();
-    if (label_size > kMaxLabel) {
-        throw std::runtime_error("packet: meta label is too large");
-    }
-    const std::string_view label_view = reader.bytes(static_cast<std::size_t>(label_size));
-    const std::uint64_t child_count = reader.varint();
-    if (child_count > kMaxChildren) {
-        throw std::runtime_error("packet: too many children");
-    }
-
-    std::vector<RouteNode> children;
-    children.reserve(static_cast<std::size_t>(child_count));
-    for (std::uint64_t i = 0; i < child_count; ++i) {
-        children.push_back(decode_node(reader, depth + 1));
-    }
-    return RouteNode::make_meta(std::string(label_view), std::move(children));
 }
 
-void expand_node_into(const RouteNode& node, std::vector<std::uint32_t>& out) {
-    if (node.kind == RouteNode::Kind::City) {
-        out.push_back(node.city);
-        return;
+/// Iterative forest decoder. An explicit frame stack replaces recursion, so a
+/// 300+ level nesting chain is decoded in O(N) without a depth limit.
+std::vector<RouteNode> decode_forest(Reader& reader, std::uint64_t count) {
+    // Every node costs at least two bytes ('C' + one-byte varint). Checking
+    // this before reserve() turns a corrupted element count into a clean
+    // runtime_error instead of a huge allocation / std::bad_alloc.
+    if (count > reader.remaining() / 2U) {
+        throw std::runtime_error("packet: node count exceeds remaining bytes");
     }
-    for (const RouteNode& child : node.children) {
-        expand_node_into(child, out);
+
+    std::vector<RouteNode> top;
+    top.reserve(static_cast<std::size_t>(count));
+    std::vector<Frame> stack;
+    stack.reserve(16);
+
+    while (top.size() < count || !stack.empty()) {
+        const std::uint8_t tag = reader.u8();
+        if (tag == 'C') {
+            const std::uint64_t id = reader.varint();
+            if (id > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::runtime_error("packet: node id overflow");
+            }
+            attach_node(top, stack, RouteNode::make_city(static_cast<std::uint32_t>(id)));
+            continue;
+        }
+        if (tag != 'M') {
+            throw std::runtime_error("packet: unknown node tag");
+        }
+
+        const std::uint64_t label_size = reader.varint();
+        if (label_size > kMaxLabel) {
+            throw std::runtime_error("packet: meta label is too large");
+        }
+        const std::string_view label_view =
+            reader.bytes(static_cast<std::size_t>(label_size));
+
+        const std::uint64_t child_count = reader.varint();
+        if (child_count > reader.remaining() / 2U) {
+            throw std::runtime_error("packet: child count exceeds remaining bytes");
+        }
+
+        RouteNode meta = RouteNode::make_meta(std::string(label_view));
+        meta.children.reserve(static_cast<std::size_t>(child_count));
+        if (child_count == 0U) {
+            attach_node(top, stack, std::move(meta));
+        } else {
+            stack.push_back(Frame{std::move(meta), child_count});
+        }
+    }
+
+    if (!stack.empty()) {
+        throw std::runtime_error("packet: truncated nested node");
+    }
+    return top;
+}
+
+void expand_node_into(const RouteNode& root, std::vector<std::uint32_t>& out) {
+    std::vector<const RouteNode*> stack;
+    stack.push_back(&root);
+    while (!stack.empty()) {
+        const RouteNode* node = stack.back();
+        stack.pop_back();
+        if (node->kind == RouteNode::Kind::City) {
+            out.push_back(node->city);
+            continue;
+        }
+        for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
+            stack.push_back(&*it);
+        }
     }
 }
 
@@ -167,13 +220,7 @@ RoutePacket decode_packet(std::string_view bytes) {
     packet.closed = reader.u8() != 0;
     packet.cost = reader.varint();
     const std::uint64_t count = reader.varint();
-    if (count > kMaxChildren) {
-        throw std::runtime_error("packet: too many top-level nodes");
-    }
-    packet.nodes.reserve(static_cast<std::size_t>(count));
-    for (std::uint64_t i = 0; i < count; ++i) {
-        packet.nodes.push_back(decode_node(reader, 0));
-    }
+    packet.nodes = decode_forest(reader, count);
     if (!reader.empty()) {
         throw std::runtime_error("packet: trailing bytes");
     }
@@ -194,8 +241,8 @@ std::string encode_packet_stream(const std::vector<RoutePacket>& packets) {
 std::vector<RoutePacket> decode_packet_stream(std::string_view bytes) {
     Reader reader(bytes);
     const std::uint64_t count = reader.varint();
-    if (count > kMaxChildren) {
-        throw std::runtime_error("packet stream: too many packets");
+    if (count > reader.remaining() / 2U) {
+        throw std::runtime_error("packet stream: packet count exceeds remaining bytes");
     }
 
     std::vector<RoutePacket> packets;
@@ -225,5 +272,3 @@ std::vector<std::uint32_t> expand_node(const RouteNode& node) {
 }
 
 } // namespace city_tsp
-
-// Full audit target
