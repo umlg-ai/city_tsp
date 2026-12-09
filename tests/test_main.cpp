@@ -461,15 +461,122 @@ void test_disconnected_unreachable() {
     }
 }
 
+void test_same_system_external_shortcut() {
+    // S0: a=0, b=1, gates g1=2 and g2=3. Direct a-b is expensive.
+    // S1: planets 4,5 and gates h1=6, h2=7 provide a 3-energy bypass.
+    city_tsp::Graph graph = make_named_graph(8);
+    graph.set_edge(0, 1, 100);
+    graph.set_edge(0, 2, 1);
+    graph.set_edge(1, 3, 1);
+
+    graph.set_edge(4, 5, 1);
+    graph.set_edge(6, 4, 1);
+    graph.set_edge(7, 5, 1);
+    graph.set_edge(6, 7, 1);
+
+    graph.set_edge(2, 6, 1);
+    graph.set_edge(7, 3, 1);
+
+    for (const std::uint32_t gate : {2U, 3U, 6U, 7U}) {
+        graph.set_kind(gate, city_tsp::NodeKind::RelayGate);
+    }
+
+    const city_tsp::Router router(graph);
+    CHECK(router.map().system_count() == 2);
+    const auto s0 = router.map().system_of(0);
+    CHECK(s0.has_value());
+    if (s0) {
+        CHECK(router.map().system(*s0).gates.size() == 2);
+    }
+
+    const city_tsp::RouteResult result = router.route(0, 1);
+    CHECK(result.success());
+    CHECK(result.energy == 5);
+    CHECK(result.energy == dijkstra_distance(graph, 0, 1));
+    CHECK(route_energy(graph, result.path) == result.energy);
+    CHECK(result.path.front() == 0);
+    CHECK(result.path.back() == 1);
+    CHECK(result.path.size() > 2);
+    CHECK(result.stats.systems_woken >= 1);
+    CHECK(std::any_of(result.path.begin(), result.path.end(),
+                      [](std::uint32_t node) { return node >= 4; }));
+
+    // With only one gate, the same-system branch must stay local and must not
+    // wake any external system.
+    city_tsp::Graph single = make_named_graph(6);
+    single.set_edge(0, 1, 10);
+    single.set_edge(0, 2, 1);
+    single.set_edge(3, 4, 1);
+    single.set_edge(3, 5, 1);
+    single.set_edge(2, 5, 1);
+    single.set_kind(2, city_tsp::NodeKind::RelayGate);
+    single.set_kind(5, city_tsp::NodeKind::RelayGate);
+
+    const city_tsp::Router single_router(single);
+    const city_tsp::RouteResult local = single_router.route(0, 1);
+    CHECK(local.success());
+    CHECK(local.energy == 10);
+    CHECK(local.stats.same_system);
+    CHECK(local.stats.systems_woken == 0);
+    CHECK((local.path == std::vector<std::uint32_t>{0, 1}));
+
+    // Two gates but no external bridge: the original local path is optimal and
+    // must be returned by the bidirectional search.
+    city_tsp::Graph no_shortcut = make_named_graph(8);
+    no_shortcut.set_edge(0, 1, 100);
+    no_shortcut.set_edge(0, 2, 1);
+    no_shortcut.set_edge(1, 3, 1);
+    no_shortcut.set_edge(4, 5, 1);
+    no_shortcut.set_edge(6, 4, 1);
+    no_shortcut.set_edge(7, 5, 1);
+    no_shortcut.set_edge(6, 7, 1);
+    for (const std::uint32_t gate : {2U, 3U, 6U, 7U}) {
+        no_shortcut.set_kind(gate, city_tsp::NodeKind::RelayGate);
+    }
+    const city_tsp::Router no_shortcut_router(no_shortcut);
+    const city_tsp::RouteResult fallback = no_shortcut_router.route(0, 1);
+    CHECK(fallback.success());
+    CHECK(fallback.energy == 100);
+    CHECK((fallback.path == std::vector<std::uint32_t>{0, 1}));
+    CHECK(route_energy(no_shortcut, fallback.path) == fallback.energy);
+}
+
+void test_deep_packet_lifecycle_10000() {
+    using city_tsp::RouteNode;
+
+    constexpr int kDepth = 10'000;
+    city_tsp::RoutePacket packet;
+    packet.closed = false;
+    packet.cost = 123;
+    packet.nodes.resize(1);
+    RouteNode* current = &packet.nodes.front();
+    for (int i = 0; i < kDepth; ++i) {
+        current->kind = RouteNode::Kind::Meta;
+        current->label = "L";
+        current->children.resize(1);
+        current = &current->children.front();
+    }
+    current->kind = RouteNode::Kind::City;
+    current->city = 42;
+
+    const std::string encoded = city_tsp::encode_packet(packet);
+    const city_tsp::RoutePacket decoded = city_tsp::decode_packet(encoded);
+    CHECK(decoded == packet);
+    CHECK(decoded.cost == 123);
+    CHECK((city_tsp::expand_route(decoded) == std::vector<std::uint32_t>{42}));
+}
+
 } // namespace
 
 int main() {
     test_packet_roundtrip_and_corruption();
     test_same_system_routing();
+    test_same_system_external_shortcut();
     test_interstellar_pruning();
     test_dense_cluster_20();
     test_long_chain_300();
     test_disconnected_unreachable();
+    test_deep_packet_lifecycle_10000();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test assertion(s) failed\n";

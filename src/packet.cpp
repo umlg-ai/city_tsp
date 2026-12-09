@@ -64,19 +64,45 @@ private:
     std::size_t pos_ = 0;
 };
 
-void encode_node(std::string& out, const RouteNode& node) {
+void emit_node_header(std::string& out, const RouteNode& node) {
     if (node.kind == RouteNode::Kind::City) {
         out.push_back('C');
         append_varint(out, node.city);
         return;
     }
-
     out.push_back('M');
     append_varint(out, node.label.size());
     out.append(node.label);
     append_varint(out, node.children.size());
-    for (const RouteNode& child : node.children) {
-        encode_node(out, child);
+}
+
+/// Iterative pre-order encoder. Deeply nested hostile packets cannot exhaust
+/// the call stack.
+void encode_node(std::string& out, const RouteNode& root) {
+    struct Frame {
+        const RouteNode* node;
+        std::size_t next_child;
+    };
+
+    emit_node_header(out, root);
+    if (root.kind != RouteNode::Kind::Meta || root.children.empty()) {
+        return;
+    }
+
+    std::vector<Frame> stack;
+    stack.push_back(Frame{&root, 0});
+    while (!stack.empty()) {
+        Frame& frame = stack.back();
+        if (frame.next_child >= frame.node->children.size()) {
+            stack.pop_back();
+            continue;
+        }
+        const RouteNode& child = frame.node->children[frame.next_child];
+        ++frame.next_child;
+        emit_node_header(out, child);
+        if (child.kind == RouteNode::Kind::Meta && !child.children.empty()) {
+            stack.push_back(Frame{&child, 0});
+        }
     }
 }
 
@@ -179,7 +205,92 @@ void expand_node_into(const RouteNode& root, std::vector<std::uint32_t>& out) {
     }
 }
 
+/// Detach and destroy a whole subtree with an explicit heap stack. The caller's
+/// vector is left empty, so its own destructor cannot recurse into the tree.
+void clear_children_iteratively(std::vector<RouteNode>& children) noexcept {
+    if (children.empty()) {
+        return;
+    }
+    std::vector<RouteNode> pending;
+    pending.swap(children);
+    while (!pending.empty()) {
+        RouteNode node = std::move(pending.back());
+        pending.pop_back();
+        for (RouteNode& child : node.children) {
+            pending.push_back(std::move(child));
+        }
+        node.children.clear();
+    }
+}
+
 } // namespace
+
+RouteNode::RouteNode(const RouteNode& other) {
+    std::vector<std::pair<const RouteNode*, RouteNode*>> stack;
+    stack.emplace_back(&other, this);
+    while (!stack.empty()) {
+        const auto [source, destination] = stack.back();
+        stack.pop_back();
+        destination->kind = source->kind;
+        destination->city = source->city;
+        destination->label = source->label;
+        destination->children.resize(source->children.size());
+        for (std::size_t i = 0; i < source->children.size(); ++i) {
+            stack.emplace_back(&source->children[i], &destination->children[i]);
+        }
+    }
+}
+
+RouteNode::RouteNode(RouteNode&& other) noexcept
+    : kind(other.kind),
+      city(other.city),
+      label(std::move(other.label)),
+      children(std::move(other.children)) {
+    // A moved-from vector is expected to be empty; make that explicit.
+    other.children.clear();
+}
+
+RouteNode& RouteNode::operator=(const RouteNode& other) {
+    if (this != &other) {
+        RouteNode copy(other);
+        *this = std::move(copy);
+    }
+    return *this;
+}
+
+RouteNode& RouteNode::operator=(RouteNode&& other) noexcept {
+    if (this != &other) {
+        clear_children_iteratively(children);
+        kind = other.kind;
+        city = other.city;
+        label = std::move(other.label);
+        children = std::move(other.children);
+        other.children.clear();
+    }
+    return *this;
+}
+
+RouteNode::~RouteNode() {
+    clear_children_iteratively(children);
+}
+
+bool operator==(const RouteNode& lhs, const RouteNode& rhs) {
+    std::vector<std::pair<const RouteNode*, const RouteNode*>> stack;
+    stack.emplace_back(&lhs, &rhs);
+    while (!stack.empty()) {
+        const auto [left, right] = stack.back();
+        stack.pop_back();
+        if (left->kind != right->kind || left->city != right->city ||
+            left->label != right->label ||
+            left->children.size() != right->children.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < left->children.size(); ++i) {
+            stack.emplace_back(&left->children[i], &right->children[i]);
+        }
+    }
+    return true;
+}
 
 RouteNode RouteNode::make_city(std::uint32_t id) {
     RouteNode node;
@@ -217,7 +328,7 @@ RoutePacket decode_packet(std::string_view bytes) {
     }
 
     RoutePacket packet;
-    packet.closed = reader.u8() != 0;
+    packet.closed = reader.u8() == static_cast<std::uint8_t>('1');
     packet.cost = reader.varint();
     const std::uint64_t count = reader.varint();
     packet.nodes = decode_forest(reader, count);

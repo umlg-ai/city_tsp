@@ -178,8 +178,13 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
             result.message = "ok";
         };
 
-        // 2. Inside one solar system the local hierarchy is used directly.
-        //    Relay gates of other systems are never woken.
+        // 2. Inside one solar system the local hierarchy is used directly when
+        //    the system has at most one gateway: other systems are never
+        //    woken. With two or more gateways the local distance is only an
+        //    initial upper bound, because a cheaper A -> G1 -> ... -> G2 -> B
+        //    detour through external systems may exist.
+        std::uint64_t same_system_fallback = INF_COST;
+        std::vector<std::uint32_t> same_system_path;
         if (*start_system == *target_system) {
             const std::uint64_t local = map_.local_distance(start, target);
             if (local == INF_COST) {
@@ -193,17 +198,23 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 result.message = "route: local path reconstruction failed";
                 return result;
             }
-            mark_same_system_activity(result.forward_systems, *start_system);
-            mark_same_system_activity(result.backward_systems, *start_system);
-            result.stats.same_system = true;
-            result.stats.systems_pruned =
-                system_count == 0U ? 0U : system_count - 1U;
-            finalise_path(std::move(path), local);
-            return result;
+            const SolarSystemInfo& local_info = map_.system(*start_system);
+            if (local_info.gates.size() <= 1U) {
+                mark_same_system_activity(result.forward_systems, *start_system);
+                mark_same_system_activity(result.backward_systems, *start_system);
+                result.stats.same_system = true;
+                result.stats.systems_pruned =
+                    system_count == 0U ? 0U : system_count - 1U;
+                finalise_path(std::move(path), local);
+                return result;
+            }
+            same_system_fallback = local;
+            same_system_path = std::move(path);
         }
 
-        // 3. Corridor bound from a direct backbone flight.
-        std::uint64_t upper_bound = INF_COST;
+        // 3. Corridor bound from a direct backbone flight. For a same-system
+        //    query with two gateways, the local path is a valid upper bound.
+        std::uint64_t upper_bound = same_system_fallback;
         const SolarSystemInfo& start_info = map_.system(*start_system);
         const SolarSystemInfo& target_info = map_.system(*target_system);
         for (const std::size_t gate_a : start_info.gate_indices) {
@@ -401,6 +412,16 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         }
 
         if (mu == INF_COST || meeting == NO_NODE) {
+            if (same_system_fallback != INF_COST && !same_system_path.empty()) {
+                result.stats.same_system = true;
+                result.stats.systems_pruned = pruned_systems;
+                result.stats.expanded_nodes =
+                    forward.expansions + backward.expansions;
+                finalise_path(std::move(same_system_path), same_system_fallback);
+                result.forward_systems = forward.activity;
+                result.backward_systems = backward.activity;
+                return result;
+            }
             result.status = RouteStatus::Unreachable;
             result.message = "route: no channel path between endpoints";
             result.forward_systems = forward.activity;

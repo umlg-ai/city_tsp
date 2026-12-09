@@ -19,12 +19,20 @@ struct RouteNode {
     std::string label;
     std::vector<RouteNode> children;
 
+    RouteNode() = default;
+    RouteNode(const RouteNode& other);
+    RouteNode(RouteNode&& other) noexcept;
+    RouteNode& operator=(const RouteNode& other);
+    RouteNode& operator=(RouteNode&& other) noexcept;
+    ~RouteNode();
+
     [[nodiscard]] static RouteNode make_city(std::uint32_t id);
     [[nodiscard]] static RouteNode make_meta(std::string label,
                                             std::vector<RouteNode> children = {});
-
-    [[nodiscard]] bool operator==(const RouteNode&) const = default;
 };
+
+/// Deep, iterative comparison. No recursion on nested meta nodes.
+[[nodiscard]] bool operator==(const RouteNode& lhs, const RouteNode& rhs);
 
 /// The interplanetary route packet.
 struct RoutePacket {
