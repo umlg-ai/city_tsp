@@ -1,15 +1,16 @@
 #include "city_tsp/coroutine.hpp"
-#include "city_tsp/exact.hpp"
 #include "city_tsp/graph.hpp"
+#include "city_tsp/map.hpp"
 #include "city_tsp/packet.hpp"
-#include "city_tsp/solver.hpp"
+#include "city_tsp/router.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
-#include <random>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,56 +30,85 @@ void check(bool condition, std::string_view expression, int line) {
 
 #define CHECK(expression) check((expression), #expression, __LINE__)
 
-std::vector<std::uint32_t> normalise(const std::vector<std::uint32_t>& raw) {
-    std::vector<std::uint32_t> result;
-    for (const std::uint32_t city : raw) {
-        if (result.empty() || result.back() != city) {
-            result.push_back(city);
-        }
-    }
-    return result;
-}
-
-std::uint64_t route_cost(const city_tsp::Graph& graph,
-                         const std::vector<std::uint32_t>& tour) {
-    std::uint64_t cost = 0;
-    for (std::size_t i = 1; i < tour.size(); ++i) {
-        const city_tsp::Weight w = graph.weight(tour[i - 1], tour[i]);
-        if (w == city_tsp::INF) {
-            return std::numeric_limits<std::uint64_t>::max();
-        }
-        cost += w;
-    }
-    return cost;
-}
-
-void check_tour_covers_all(const city_tsp::Graph& graph,
-                           const std::vector<std::uint32_t>& tour) {
-    CHECK(tour.size() >= 2);
-    if (tour.size() < 2) {
-        return;
-    }
-    CHECK(tour.front() == tour.back());
-    std::vector<bool> seen(graph.size(), false);
-    for (const std::uint32_t city : tour) {
-        CHECK(city < graph.size());
-        if (city < graph.size()) {
-            seen[city] = true;
-        }
-    }
-    CHECK(std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }));
-}
-
 city_tsp::Graph make_named_graph(std::size_t count) {
     std::vector<std::string> names;
     names.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        names.push_back("city_" + std::to_string(i));
+        names.push_back("node_" + std::to_string(i));
     }
     return city_tsp::Graph(std::move(names));
 }
 
-void test_packet_roundtrip() {
+std::uint64_t route_energy(const city_tsp::Graph& graph,
+                           const std::vector<std::uint32_t>& path) {
+    std::uint64_t total = 0;
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        const city_tsp::Weight weight = graph.weight(path[i - 1U], path[i]);
+        if (weight == city_tsp::INF) {
+            return city_tsp::INF_COST;
+        }
+        if (total > city_tsp::INF_COST - weight) {
+            return city_tsp::INF_COST;
+        }
+        total += weight;
+    }
+    return total;
+}
+
+std::uint64_t dijkstra_distance(const city_tsp::Graph& graph,
+                                std::uint32_t from,
+                                std::uint32_t to) {
+    using Entry = std::pair<std::uint64_t, std::uint32_t>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
+    std::vector<std::uint64_t> dist(graph.size(), city_tsp::INF_COST);
+    dist[from] = 0;
+    queue.emplace(0, from);
+    while (!queue.empty()) {
+        const auto [d, u] = queue.top();
+        queue.pop();
+        if (d != dist[u]) {
+            continue;
+        }
+        if (u == to) {
+            return d;
+        }
+        for (const std::uint32_t v : graph.neighbors(u)) {
+            const city_tsp::Weight weight = graph.weight(u, v);
+            if (weight == city_tsp::INF) {
+                continue;
+            }
+            const std::uint64_t candidate = d + weight;
+            if (candidate < dist[v]) {
+                dist[v] = candidate;
+                queue.emplace(candidate, v);
+            }
+        }
+    }
+    return dist[to];
+}
+
+std::string encode_varint(std::uint64_t value) {
+    std::string out;
+    while (value >= 0x80U) {
+        out.push_back(static_cast<char>((value & 0x7FU) | 0x80U));
+        value >>= 7U;
+    }
+    out.push_back(static_cast<char>(value));
+    return out;
+}
+
+bool throws_runtime_error(const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+void test_packet_roundtrip_and_corruption() {
     using city_tsp::RouteNode;
     using city_tsp::RoutePacket;
 
@@ -86,20 +116,18 @@ void test_packet_roundtrip() {
     packet.closed = true;
     packet.cost = 42;
     packet.nodes.push_back(RouteNode::make_meta(
-        "HUB",
-        {RouteNode::make_city(1),
-         RouteNode::make_meta("RING",
-                              {RouteNode::make_city(2), RouteNode::make_city(3),
-                               RouteNode::make_city(2)}),
-         RouteNode::make_city(1)}));
+        "HUB", {RouteNode::make_city(1),
+                RouteNode::make_meta("RING", {RouteNode::make_city(2),
+                                              RouteNode::make_city(3),
+                                              RouteNode::make_city(2)}),
+                RouteNode::make_city(1)}));
 
     const std::string encoded = city_tsp::encode_packet(packet);
     const RoutePacket decoded = city_tsp::decode_packet(encoded);
     CHECK(decoded == packet);
     CHECK(decoded.cost == 42);
-
-    const std::vector<std::uint32_t> expanded = city_tsp::expand_route(decoded);
-    CHECK((expanded == std::vector<std::uint32_t>{1, 2, 3, 2, 1}));
+    CHECK((city_tsp::expand_route(decoded) ==
+           std::vector<std::uint32_t>{1, 2, 3, 2, 1}));
 
     const std::string stream = city_tsp::encode_packet_stream({packet, packet});
     const auto packets = city_tsp::decode_packet_stream(stream);
@@ -107,327 +135,453 @@ void test_packet_roundtrip() {
     CHECK(packets.front() == packet);
     CHECK(packets.back() == packet);
 
-    bool threw = false;
-    try {
-        static_cast<void>(city_tsp::decode_packet("NOPE"));
-    } catch (const std::runtime_error&) {
-        threw = true;
+    // 400 levels of meta nesting: the old kMaxDepth = 256 would reject this.
+    RouteNode deep = RouteNode::make_city(7);
+    for (int i = 0; i < 400; ++i) {
+        deep = RouteNode::make_meta("L", {deep});
     }
-    CHECK(threw);
+    RoutePacket deep_packet;
+    deep_packet.closed = false;
+    deep_packet.nodes.push_back(deep);
+    const RoutePacket deep_decoded =
+        city_tsp::decode_packet(city_tsp::encode_packet(deep_packet));
+    CHECK((city_tsp::expand_route(deep_decoded) == std::vector<std::uint32_t>{7}));
+
+    CHECK(throws_runtime_error([] { static_cast<void>(city_tsp::decode_packet("NOPE")); }));
+    CHECK(throws_runtime_error([] { static_cast<void>(city_tsp::decode_packet("")); }));
+
+    std::string truncated = encoded;
+    truncated.pop_back();
+    CHECK(throws_runtime_error(
+        [&truncated] { static_cast<void>(city_tsp::decode_packet(truncated)); }));
+
+    std::string overflow = "CTS1";
+    overflow.push_back('0');
+    for (int i = 0; i < 9; ++i) {
+        overflow.push_back(static_cast<char>(0x80));
+    }
+    overflow.push_back(static_cast<char>(0x02));
+    CHECK(throws_runtime_error(
+        [&overflow] { static_cast<void>(city_tsp::decode_packet(overflow)); }));
+
+    std::string too_long = "CTS1";
+    too_long.push_back('0');
+    for (int i = 0; i < 10; ++i) {
+        too_long.push_back(static_cast<char>(0x80));
+    }
+    CHECK(throws_runtime_error(
+        [&too_long] { static_cast<void>(city_tsp::decode_packet(too_long)); }));
+
+    std::string huge_count = "CTS1";
+    huge_count.push_back('0');
+    huge_count += encode_varint(0);
+    huge_count += encode_varint(1'000'000);
+    CHECK(throws_runtime_error(
+        [&huge_count] { static_cast<void>(city_tsp::decode_packet(huge_count)); }));
+
+    std::string huge_children = "CTS1";
+    huge_children.push_back('0');
+    huge_children += encode_varint(0);
+    huge_children += encode_varint(1);
+    huge_children.push_back('M');
+    huge_children += encode_varint(0);
+    huge_children += encode_varint(1'000'000);
+    CHECK(throws_runtime_error([&huge_children] {
+        static_cast<void>(city_tsp::decode_packet(huge_children));
+    }));
+
+    const std::string huge_stream = encode_varint(1'000'000);
+    CHECK(throws_runtime_error([&huge_stream] {
+        static_cast<void>(city_tsp::decode_packet_stream(huge_stream));
+    }));
+
+    std::string truncated_stream = encode_varint(1);
+    truncated_stream += encode_varint(10);
+    CHECK(throws_runtime_error([&truncated_stream] {
+        static_cast<void>(city_tsp::decode_packet_stream(truncated_stream));
+    }));
 }
 
-std::uint64_t brute_force_cost(const city_tsp::Graph& graph,
-                               const std::vector<std::uint32_t>& cities) {
-    if (cities.size() <= 1) {
-        return 0;
-    }
-    std::vector<std::uint32_t> tail(cities.begin() + 1, cities.end());
-    std::sort(tail.begin(), tail.end());
+city_tsp::Graph build_same_system_graph() {
+    city_tsp::Graph graph = make_named_graph(15);
+    // S0 planets 0..3, gate 10, satellite 13.
+    graph.set_edge(0, 1, 2);
+    graph.set_edge(1, 2, 2);
+    graph.set_edge(2, 3, 3);
+    graph.set_edge(0, 2, 10);
+    graph.set_edge(0, 3, 12);
+    graph.set_edge(1, 3, 9);
+    graph.set_edge(10, 3, 50);
+    graph.set_edge(10, 0, 60);
+    graph.set_edge(13, 1, 1);
+    graph.set_kind(10, city_tsp::NodeKind::RelayGate);
 
-    const std::uint64_t inf = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t best = inf;
-    do {
-        std::uint64_t cost = 0;
-        std::uint32_t previous = cities.front();
-        bool valid = true;
-        for (const std::uint32_t city : tail) {
-            const city_tsp::Weight w = graph.weight(previous, city);
-            if (w == city_tsp::INF) {
-                valid = false;
-                break;
-            }
-            cost += w;
-            previous = city;
-        }
-        if (valid) {
-            const city_tsp::Weight w = graph.weight(previous, cities.front());
-            if (w != city_tsp::INF) {
-                cost += w;
-                best = std::min(best, cost);
-            }
-        }
-    } while (std::next_permutation(tail.begin(), tail.end()));
-    return best;
-}
+    // S1 planets 4..7, gate 11, satellite 14.
+    graph.set_edge(4, 5, 2);
+    graph.set_edge(5, 6, 2);
+    graph.set_edge(6, 7, 3);
+    graph.set_edge(4, 6, 10);
+    graph.set_edge(11, 7, 20);
+    graph.set_edge(11, 4, 30);
+    graph.set_edge(14, 5, 1);
+    graph.set_kind(11, city_tsp::NodeKind::RelayGate);
 
-void test_held_karp_matches_brute_force() {
-    std::mt19937 rng(1234567U);
-    std::uniform_int_distribution<int> weight_dist(1, 30);
+    // S2 planets 8..9, gate 12.
+    graph.set_edge(8, 9, 2);
+    graph.set_edge(12, 9, 5);
+    graph.set_kind(12, city_tsp::NodeKind::RelayGate);
 
-    for (std::size_t n = 3; n <= 8; ++n) {
-        for (int trial = 0; trial < 20; ++trial) {
-            city_tsp::Graph graph = make_named_graph(n);
-            for (std::size_t i = 0; i < n; ++i) {
-                for (std::size_t j = i + 1; j < n; ++j) {
-                    graph.set_edge(static_cast<std::uint32_t>(i),
-                                   static_cast<std::uint32_t>(j),
-                                   static_cast<city_tsp::Weight>(weight_dist(rng)));
-                }
-            }
-
-            std::vector<std::uint32_t> cities;
-            for (std::size_t i = 0; i < n; ++i) {
-                cities.push_back(static_cast<std::uint32_t>(i));
-            }
-
-            const city_tsp::ExactCycle exact = city_tsp::held_karp_cycle(graph, cities);
-            CHECK(exact.found);
-            if (!exact.found) {
-                continue;
-            }
-            const std::uint64_t brute = brute_force_cost(graph, cities);
-            CHECK(exact.cost == brute);
-            CHECK(exact.order.front() == cities.front());
-            CHECK(exact.order.back() == cities.front());
-            CHECK(exact.order.size() == n + 1);
-            CHECK(route_cost(graph, exact.order) == exact.cost);
-        }
-    }
-
-    // Sparse graph: a 4-cycle without chords has a Hamiltonian cycle ...
-    city_tsp::Graph cycle = make_named_graph(4);
-    cycle.set_edge(0, 1, 3);
-    cycle.set_edge(1, 2, 4);
-    cycle.set_edge(2, 3, 5);
-    cycle.set_edge(3, 0, 6);
-    const city_tsp::ExactCycle cycle_result =
-        city_tsp::held_karp_cycle(cycle, {0, 1, 2, 3});
-    CHECK(cycle_result.found);
-    CHECK(cycle_result.cost == 18);
-
-    // ... while a star has no Hamiltonian cycle at all.
-    city_tsp::Graph star = make_named_graph(4);
-    star.set_edge(0, 1, 1);
-    star.set_edge(0, 2, 1);
-    star.set_edge(0, 3, 1);
-    const city_tsp::ExactCycle star_result =
-        city_tsp::held_karp_cycle(star, {0, 1, 2, 3});
-    CHECK(!star_result.found);
-}
-
-city_tsp::Graph build_structured_graph() {
-    using city_tsp::Weight;
-
-    city_tsp::Graph graph = make_named_graph(25);
-
-    // Ring A.
-    graph.set_edge(0, 1, 10);
-    graph.set_edge(1, 2, 12);
-    graph.set_edge(2, 3, 9);
-    graph.set_edge(3, 4, 11);
-    graph.set_edge(4, 0, 13);
-
-    // Ring B.
-    graph.set_edge(5, 6, 8);
-    graph.set_edge(6, 7, 9);
-    graph.set_edge(7, 8, 10);
-    graph.set_edge(8, 9, 7);
-    graph.set_edge(9, 10, 11);
-    graph.set_edge(10, 5, 12);
-
-    // Bridge between the two rings.
-    graph.set_edge(4, 5, 7);
-
-    const std::vector<std::pair<std::uint32_t, Weight>> suburbs = {
-        {11, 2}, {12, 3}, {13, 2}, {14, 4},
-        {15, 3}, {16, 2}, {17, 4}, {18, 3},
-    };
-    const std::vector<std::uint32_t> suburb_parents = {0, 1, 2, 3, 5, 6, 7, 9};
-    for (std::size_t i = 0; i < suburbs.size(); ++i) {
-        graph.set_edge(suburbs[i].first, suburb_parents[i], suburbs[i].second);
-    }
-
-    const std::vector<std::pair<std::uint32_t, Weight>> dead_ends = {
-        {19, 6}, {20, 9}, {21, 8}, {22, 12}, {23, 7}, {24, 10},
-    };
-    const std::vector<std::uint32_t> dead_end_parents = {0, 4, 5, 8, 10, 3};
-    for (std::size_t i = 0; i < dead_ends.size(); ++i) {
-        graph.set_edge(dead_ends[i].first, dead_end_parents[i], dead_ends[i].second);
-    }
-
+    graph.set_edge(10, 11, 100);
+    graph.set_edge(11, 12, 100);
     return graph;
 }
 
-void test_small_solvers() {
-    {
-        city_tsp::Graph single = make_named_graph(1);
-        const city_tsp::TspResult result = city_tsp::solve_tsp(single);
-        CHECK(result.success);
-        CHECK(result.optimal);
-        CHECK(result.cost == 0);
-        CHECK(result.tour == std::vector<std::uint32_t>({0, 0}));
+void test_same_system_routing() {
+    const city_tsp::Graph graph = build_same_system_graph();
+    const city_tsp::Router router(graph);
+    CHECK(router.map().system_count() == 3);
+
+    const city_tsp::RouteResult result = router.route(0, 2);
+    CHECK(result.success());
+    CHECK(result.stats.same_system);
+    CHECK(result.stats.systems_woken == 0);
+    CHECK(result.energy == 4);
+    CHECK((result.path == std::vector<std::uint32_t>{0, 1, 2}));
+    CHECK(route_energy(graph, result.path) == result.energy);
+    CHECK(result.packet.size() > 4);
+    CHECK(result.energy == dijkstra_distance(graph, 0, 2));
+
+    const auto s0 = router.map().system_of(0);
+    const auto s1 = router.map().system_of(4);
+    const auto s2 = router.map().system_of(9);
+    CHECK(s0.has_value());
+    CHECK(s1.has_value());
+    CHECK(s2.has_value());
+    if (s0 && s1 && s2) {
+        CHECK(result.forward_systems[*s0] == city_tsp::SystemActivity::Closed);
+        CHECK(result.forward_systems[*s1] == city_tsp::SystemActivity::Ignored);
+        CHECK(result.forward_systems[*s2] == city_tsp::SystemActivity::Ignored);
+        CHECK(result.backward_systems[*s2] == city_tsp::SystemActivity::Ignored);
     }
-    {
-        city_tsp::Graph pair = make_named_graph(2);
-        pair.set_edge(0, 1, 9);
-        const city_tsp::TspResult result = city_tsp::solve_tsp(pair);
-        CHECK(result.success);
-        CHECK(result.cost == 18);
-        check_tour_covers_all(pair, result.tour);
-    }
-    {
-        city_tsp::Graph star = make_named_graph(6);
-        std::uint64_t leaf_sum = 0;
-        for (std::uint32_t leaf = 1; leaf < 6; ++leaf) {
-            const city_tsp::Weight w = 5U + leaf * 2U;
-            star.set_edge(0, leaf, w);
-            leaf_sum += w;
+
+    const city_tsp::RouteResult via_satellite = router.route(0, 13);
+    CHECK(via_satellite.success());
+    CHECK(via_satellite.energy == 3);
+    CHECK((via_satellite.path == std::vector<std::uint32_t>{0, 1, 13}));
+    CHECK(route_energy(graph, via_satellite.path) == via_satellite.energy);
+}
+
+city_tsp::Graph build_interstellar_graph() {
+    city_tsp::Graph graph = make_named_graph(41);
+    const std::vector<std::uint32_t> bases = {0, 8, 16, 24};
+    for (const std::uint32_t base : bases) {
+        for (std::uint32_t i = 0; i + 1U < 8U; ++i) {
+            graph.set_edge(base + i, base + i + 1U, 2);
         }
-        const city_tsp::TspResult result = city_tsp::solve_tsp(star);
-        CHECK(result.success);
-        CHECK(result.cost == leaf_sum * 2U);
-        CHECK(result.stats.dead_ends_folded == 5);
-        check_tour_covers_all(star, result.tour);
+        graph.set_edge(base + 0U, base + 4U, 3);
+        graph.set_edge(base + 1U, base + 5U, 4);
+        graph.set_edge(base + 2U, base + 6U, 3);
+        graph.set_edge(base + 3U, base + 7U, 4);
     }
-    {
-        city_tsp::Graph triangle = make_named_graph(3);
-        triangle.set_edge(0, 1, 3);
-        triangle.set_edge(1, 2, 4);
-        triangle.set_edge(2, 0, 5);
-        const city_tsp::TspResult result = city_tsp::solve_tsp(triangle);
-        CHECK(result.success);
-        CHECK(result.optimal);
-        CHECK(result.cost == 12);
-        CHECK(result.stats.rings_collapsed == 1);
-        check_tour_covers_all(triangle, result.tour);
+
+    graph.set_edge(32, 0, 4);
+    graph.set_edge(32, 4, 4);
+    graph.set_edge(32, 7, 5);
+    graph.set_edge(33, 8, 3);
+    graph.set_edge(33, 12, 4);
+    graph.set_edge(34, 15, 3);
+    graph.set_edge(34, 11, 4);
+    graph.set_edge(35, 16, 4);
+    graph.set_edge(35, 20, 4);
+    graph.set_edge(35, 23, 5);
+    graph.set_edge(36, 24, 4);
+    graph.set_edge(36, 28, 4);
+    graph.set_edge(36, 31, 5);
+
+    graph.set_edge(37, 1, 1);
+    graph.set_edge(38, 9, 1);
+    graph.set_edge(39, 17, 1);
+    graph.set_edge(40, 25, 1);
+
+    graph.set_edge(32, 33, 20);
+    graph.set_edge(34, 36, 25);
+    graph.set_edge(33, 35, 80);
+    graph.set_edge(35, 36, 300);
+
+    for (const std::uint32_t gate : {32U, 33U, 34U, 35U, 36U}) {
+        graph.set_kind(gate, city_tsp::NodeKind::RelayGate);
     }
+    return graph;
 }
 
-void test_figure_eight() {
-    city_tsp::Graph graph = make_named_graph(7);
-    graph.set_edge(0, 1, 3);
-    graph.set_edge(1, 2, 4);
-    graph.set_edge(2, 3, 5);
-    graph.set_edge(3, 0, 6);
-    graph.set_edge(0, 4, 2);
-    graph.set_edge(4, 5, 7);
-    graph.set_edge(5, 6, 8);
-    graph.set_edge(6, 0, 9);
-
-    city_tsp::SolverOptions options;
-    options.radio_timeout = 1;
-    const city_tsp::TspResult result = city_tsp::solve_tsp(graph, options);
-    CHECK(result.success);
-    CHECK(result.optimal);
-    CHECK(result.cost == 3 + 4 + 5 + 6 + 2 + 7 + 8 + 9);
-    CHECK(result.stats.rings_collapsed == 2);
-    CHECK(result.stats.coroutine_pauses >= 1);
-    check_tour_covers_all(graph, result.tour);
-}
-
-void test_structured_25_cities() {
-    const city_tsp::Graph graph = build_structured_graph();
-
-    city_tsp::SolverOptions options;
-    options.radio_timeout = 1; // exercise the Paused/co_await path
-    const city_tsp::TspResult result = city_tsp::solve_tsp(graph, options);
-
-    CHECK(result.success);
-    CHECK(result.optimal);
-    if (!result.success) {
-        std::cerr << "structured solver message: " << result.message << '\n';
+void test_interstellar_pruning() {
+    const city_tsp::Graph graph = build_interstellar_graph();
+    const city_tsp::Router router(graph);
+    CHECK(router.map().system_count() == 4);
+    if (router.map().system_count() != 4) {
         return;
     }
 
-    check_tour_covers_all(graph, result.tour);
-    CHECK(route_cost(graph, result.tour) == result.cost);
+    const auto s0 = router.map().system_of(0);
+    const auto s2 = router.map().system_of(16);
+    CHECK(s0.has_value());
+    CHECK(s2.has_value());
 
-    const std::uint64_t ring_a = 10 + 12 + 9 + 11 + 13;
-    const std::uint64_t ring_b = 8 + 9 + 10 + 7 + 11 + 12;
-    const std::uint64_t bridge = 2 * 7;
-    const std::uint64_t leaves = 2 * (2 + 3 + 2 + 4 + 3 + 2 + 4 + 3 +
-                                      6 + 9 + 8 + 12 + 7 + 10);
-    const std::uint64_t expected = ring_a + ring_b + bridge + leaves;
-    CHECK(result.cost == expected);
+    const city_tsp::RouteResult result = router.route(0, 31);
+    CHECK(result.success());
+    if (!result.success()) {
+        std::cerr << "interstellar message: " << result.message << '\n';
+        return;
+    }
 
-    CHECK(result.stats.suburbs_absorbed == 8);
-    CHECK(result.stats.dead_ends_folded >= 6);
-    CHECK(result.stats.rings_collapsed == 2);
-    CHECK(result.stats.coroutine_pauses >= 1);
-    CHECK(result.stats.coroutine_wakes >= 1);
-    CHECK(result.stats.radio_packets >= 4);
+    const std::uint64_t reference = dijkstra_distance(graph, 0, 31);
+    CHECK(result.energy == reference);
+    CHECK(route_energy(graph, result.path) == result.energy);
+    CHECK(result.path.front() == 0);
+    CHECK(result.path.back() == 31);
+    CHECK(result.stats.systems_pruned >= 1);
+    CHECK(result.stats.systems_woken >= 1);
+    CHECK(result.stats.expanded_nodes > 0);
 
-    const auto suburb_count = static_cast<std::size_t>(std::count(
-        result.initial_states.begin(), result.initial_states.end(),
-        city_tsp::CityState::Suburb));
-    const auto dead_end_count = static_cast<std::size_t>(std::count(
-        result.initial_states.begin(), result.initial_states.end(),
-        city_tsp::CityState::DeadEnd));
-    const auto active_count = static_cast<std::size_t>(std::count(
-        result.initial_states.begin(), result.initial_states.end(),
-        city_tsp::CityState::Active));
-    CHECK(suburb_count == 8);
-    CHECK(dead_end_count == 6);
-    CHECK(active_count == 11);
-    CHECK(std::all_of(result.final_states.begin(), result.final_states.end(),
-                      [](city_tsp::CityState state) {
-                          return state == city_tsp::CityState::Collapsed;
-                      }));
+    if (s2) {
+        CHECK(result.forward_systems[*s2] == city_tsp::SystemActivity::Ignored ||
+              result.forward_systems[*s2] == city_tsp::SystemActivity::Paused);
+        CHECK(result.backward_systems[*s2] == city_tsp::SystemActivity::Ignored ||
+              result.backward_systems[*s2] == city_tsp::SystemActivity::Paused);
+    }
 
-    bool saw_pause = false;
-    bool saw_wake = false;
-    bool saw_final = false;
-    std::size_t ring_events = 0;
-    for (const city_tsp::SolverEvent& event : result.events) {
-        saw_pause = saw_pause || event.kind == city_tsp::SolverEventKind::RadioPaused;
-        saw_wake = saw_wake || event.kind == city_tsp::SolverEventKind::CoroutineWoken;
-        saw_final = saw_final || event.kind == city_tsp::SolverEventKind::Finalized;
-        if (event.kind == city_tsp::SolverEventKind::RingCollapsed) {
-            ++ring_events;
+    // A satellite endpoint is shifted to its host and the orbit weight is added.
+    const city_tsp::RouteResult satellite_route = router.route(37, 40);
+    CHECK(satellite_route.success());
+    CHECK(satellite_route.energy == dijkstra_distance(graph, 37, 40));
+    CHECK(satellite_route.path.front() == 37);
+    CHECK(satellite_route.path.back() == 40);
+}
+
+void test_dense_cluster_20() {
+    constexpr std::uint32_t kPlanets = 20;
+    city_tsp::Graph graph = make_named_graph(27);
+    for (std::uint32_t i = 0; i < kPlanets; ++i) {
+        for (std::uint32_t j = i + 1U; j < kPlanets; ++j) {
+            const city_tsp::Weight weight =
+                static_cast<city_tsp::Weight>(1U + ((i * 7U + j * 13U) % 19U));
+            graph.set_edge(i, j, weight);
         }
     }
-    CHECK(saw_pause);
-    CHECK(saw_wake);
-    CHECK(saw_final);
-    CHECK(ring_events == 2);
+    graph.set_edge(20, 0, 3);
+    graph.set_edge(20, 5, 4);
+    graph.set_edge(20, 10, 3);
+    graph.set_edge(20, 15, 5);
+    graph.set_kind(20, city_tsp::NodeKind::RelayGate);
+
+    for (std::uint32_t i = 21; i < 26; ++i) {
+        for (std::uint32_t j = i + 1U; j < 26; ++j) {
+            graph.set_edge(i, j, static_cast<city_tsp::Weight>(2U + (i + j) % 7U));
+        }
+    }
+    graph.set_edge(26, 21, 2);
+    graph.set_edge(26, 23, 3);
+    graph.set_edge(26, 25, 2);
+    graph.set_kind(26, city_tsp::NodeKind::RelayGate);
+
+    graph.set_edge(20, 26, 10);
+
+    city_tsp::MapOptions options;
+    options.max_cluster_size = 24;
+    const city_tsp::Router router(graph, options);
+    CHECK(router.map().system_count() == 2);
+
+    for (std::uint32_t node = 0; node < graph.size(); ++node) {
+        CHECK(!router.map().is_satellite(node));
+    }
+
+    const city_tsp::RouteResult result = router.route(3, 24);
+    CHECK(result.success());
+    CHECK(result.energy == dijkstra_distance(graph, 3, 24));
+    CHECK(route_energy(graph, result.path) == result.energy);
+    CHECK(!result.stats.same_system);
+    CHECK(result.stats.expanded_nodes > 0);
+}
+
+void test_long_chain_300() {
+    constexpr std::uint32_t kChain = 300;
+    city_tsp::Graph graph = make_named_graph(kChain);
+    for (std::uint32_t i = 0; i + 1U < kChain; ++i) {
+        graph.set_edge(i, i + 1U, 1);
+    }
+
+    city_tsp::MapOptions options;
+    options.max_cluster_size = kChain;
+    const city_tsp::Router router(graph, options);
+    const city_tsp::RouteResult result = router.route(0, kChain - 1U);
+    CHECK(result.success());
+    CHECK(result.energy == 299);
+    CHECK(result.path.size() == kChain);
+    CHECK(result.path.front() == 0);
+    CHECK(result.path.back() == kChain - 1U);
+    CHECK(route_energy(graph, result.path) == result.energy);
+    CHECK(result.energy == dijkstra_distance(graph, 0, kChain - 1U));
 
     const city_tsp::RoutePacket decoded = city_tsp::decode_packet(result.packet);
-    CHECK(decoded.cost == result.cost);
-    std::vector<std::uint32_t> expanded = normalise(city_tsp::expand_route(decoded));
-    if (expanded.size() == 1) {
-        expanded.push_back(expanded.front());
-    }
-    if (expanded.front() != expanded.back()) {
-        expanded.push_back(expanded.front());
-    }
-    CHECK(expanded == result.tour);
+    CHECK(decoded.cost == result.energy);
+    CHECK(city_tsp::expand_route(decoded) == result.path);
+}
 
-    const auto history = city_tsp::decode_packet_stream(result.history);
-    CHECK(history.size() >= 4);
-    CHECK(!history.empty());
-    if (!history.empty()) {
-        CHECK(history.back() == decoded);
+void test_disconnected_unreachable() {
+    {
+        city_tsp::Graph graph = make_named_graph(6);
+        graph.set_edge(0, 1, 1);
+        graph.set_edge(0, 4, 1);
+        graph.set_edge(1, 4, 2);
+        graph.set_edge(2, 3, 1);
+        graph.set_edge(2, 5, 1);
+        graph.set_edge(3, 5, 2);
+        graph.set_kind(4, city_tsp::NodeKind::RelayGate);
+        graph.set_kind(5, city_tsp::NodeKind::RelayGate);
+
+        const city_tsp::Router router(graph);
+        const city_tsp::RouteResult result = router.route(0, 2);
+        CHECK(result.status == city_tsp::RouteStatus::Unreachable);
+        CHECK(!result.success());
+        CHECK(!result.message.empty());
+    }
+    {
+        city_tsp::Graph graph = make_named_graph(6);
+        graph.set_edge(0, 1, 1);
+        graph.set_edge(1, 2, 1);
+        graph.set_edge(2, 0, 1);
+        graph.set_edge(3, 4, 1);
+        graph.set_edge(4, 5, 1);
+        graph.set_edge(5, 3, 1);
+
+        const city_tsp::Router router(graph);
+        const city_tsp::RouteResult result = router.route(0, 3);
+        CHECK(result.status == city_tsp::RouteStatus::Unreachable);
+        CHECK(!result.success());
     }
 }
 
-void test_disconnected_graph() {
-    city_tsp::Graph graph = make_named_graph(6);
-    graph.set_edge(0, 1, 1);
-    graph.set_edge(1, 2, 1);
-    graph.set_edge(2, 0, 1);
-    graph.set_edge(3, 4, 1);
-    graph.set_edge(4, 5, 1);
-    graph.set_edge(5, 3, 1);
+void test_same_system_external_shortcut() {
+    // S0: a=0, b=1, gates g1=2 and g2=3. Direct a-b is expensive.
+    // S1: planets 4,5 and gates h1=6, h2=7 provide a 3-energy bypass.
+    city_tsp::Graph graph = make_named_graph(8);
+    graph.set_edge(0, 1, 100);
+    graph.set_edge(0, 2, 1);
+    graph.set_edge(1, 3, 1);
 
-    const city_tsp::TspResult result = city_tsp::solve_tsp(graph);
-    CHECK(!result.success);
-    CHECK(!result.message.empty());
+    graph.set_edge(4, 5, 1);
+    graph.set_edge(6, 4, 1);
+    graph.set_edge(7, 5, 1);
+    graph.set_edge(6, 7, 1);
+
+    graph.set_edge(2, 6, 1);
+    graph.set_edge(7, 3, 1);
+
+    for (const std::uint32_t gate : {2U, 3U, 6U, 7U}) {
+        graph.set_kind(gate, city_tsp::NodeKind::RelayGate);
+    }
+
+    const city_tsp::Router router(graph);
+    CHECK(router.map().system_count() == 2);
+    const auto s0 = router.map().system_of(0);
+    CHECK(s0.has_value());
+    if (s0) {
+        CHECK(router.map().system(*s0).gates.size() == 2);
+    }
+
+    const city_tsp::RouteResult result = router.route(0, 1);
+    CHECK(result.success());
+    CHECK(result.energy == 5);
+    CHECK(result.energy == dijkstra_distance(graph, 0, 1));
+    CHECK(route_energy(graph, result.path) == result.energy);
+    CHECK(result.path.front() == 0);
+    CHECK(result.path.back() == 1);
+    CHECK(result.path.size() > 2);
+    CHECK(result.stats.systems_woken >= 1);
+    CHECK(std::any_of(result.path.begin(), result.path.end(),
+                      [](std::uint32_t node) { return node >= 4; }));
+
+    // With only one gate, the same-system branch must stay local and must not
+    // wake any external system.
+    city_tsp::Graph single = make_named_graph(6);
+    single.set_edge(0, 1, 10);
+    single.set_edge(0, 2, 1);
+    single.set_edge(3, 4, 1);
+    single.set_edge(3, 5, 1);
+    single.set_edge(2, 5, 1);
+    single.set_kind(2, city_tsp::NodeKind::RelayGate);
+    single.set_kind(5, city_tsp::NodeKind::RelayGate);
+
+    const city_tsp::Router single_router(single);
+    const city_tsp::RouteResult local = single_router.route(0, 1);
+    CHECK(local.success());
+    CHECK(local.energy == 10);
+    CHECK(local.stats.same_system);
+    CHECK(local.stats.systems_woken == 0);
+    CHECK((local.path == std::vector<std::uint32_t>{0, 1}));
+
+    // Two gates but no external bridge: the original local path is optimal and
+    // must be returned by the bidirectional search.
+    city_tsp::Graph no_shortcut = make_named_graph(8);
+    no_shortcut.set_edge(0, 1, 100);
+    no_shortcut.set_edge(0, 2, 1);
+    no_shortcut.set_edge(1, 3, 1);
+    no_shortcut.set_edge(4, 5, 1);
+    no_shortcut.set_edge(6, 4, 1);
+    no_shortcut.set_edge(7, 5, 1);
+    no_shortcut.set_edge(6, 7, 1);
+    for (const std::uint32_t gate : {2U, 3U, 6U, 7U}) {
+        no_shortcut.set_kind(gate, city_tsp::NodeKind::RelayGate);
+    }
+    const city_tsp::Router no_shortcut_router(no_shortcut);
+    const city_tsp::RouteResult fallback = no_shortcut_router.route(0, 1);
+    CHECK(fallback.success());
+    CHECK(fallback.energy == 100);
+    CHECK((fallback.path == std::vector<std::uint32_t>{0, 1}));
+    CHECK(route_energy(no_shortcut, fallback.path) == fallback.energy);
+}
+
+void test_deep_packet_lifecycle_10000() {
+    using city_tsp::RouteNode;
+
+    constexpr int kDepth = 10'000;
+    city_tsp::RoutePacket packet;
+    packet.closed = false;
+    packet.cost = 123;
+    packet.nodes.resize(1);
+    RouteNode* current = &packet.nodes.front();
+    for (int i = 0; i < kDepth; ++i) {
+        current->kind = RouteNode::Kind::Meta;
+        current->label = "L";
+        current->children.resize(1);
+        current = &current->children.front();
+    }
+    current->kind = RouteNode::Kind::City;
+    current->city = 42;
+
+    const std::string encoded = city_tsp::encode_packet(packet);
+    const city_tsp::RoutePacket decoded = city_tsp::decode_packet(encoded);
+    CHECK(decoded == packet);
+    CHECK(decoded.cost == 123);
+    CHECK((city_tsp::expand_route(decoded) == std::vector<std::uint32_t>{42}));
 }
 
 } // namespace
 
 int main() {
-    test_packet_roundtrip();
-    test_held_karp_matches_brute_force();
-    test_small_solvers();
-    test_figure_eight();
-    test_structured_25_cities();
-    test_disconnected_graph();
+    test_packet_roundtrip_and_corruption();
+    test_same_system_routing();
+    test_same_system_external_shortcut();
+    test_interstellar_pruning();
+    test_dense_cluster_20();
+    test_long_chain_300();
+    test_disconnected_unreachable();
+    test_deep_packet_lifecycle_10000();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test assertion(s) failed\n";
         return 1;
     }
-    std::cout << "all city_tsp tests passed\n";
+    std::cout << "all city_tsp routing tests passed\n";
     return 0;
 }

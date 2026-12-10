@@ -1,5 +1,6 @@
 #pragma once
 
+#include "city_tsp/map.hpp"
 #include "city_tsp/packet.hpp"
 #include "city_tsp/types.hpp"
 
@@ -7,21 +8,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <queue>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace city_tsp {
 
-/// Minimal stackless coroutine generator. The coroutine frame is heap
-/// allocated by the compiler, but no recursion or manual stack is used.
+/// Minimal stackless coroutine generator.
 template <typename T>
 class Generator {
 public:
     struct promise_type {
         T current{};
         std::exception_ptr error;
+        std::uint64_t yields = 0;
 
         Generator get_return_object() noexcept {
             return Generator{std::coroutine_handle<promise_type>::from_promise(*this)};
@@ -32,12 +33,15 @@ public:
         void unhandled_exception() noexcept { error = std::current_exception(); }
         std::suspend_always yield_value(T value) {
             current = std::move(value);
+            ++yields;
             return {};
         }
     };
 
-    explicit Generator(std::coroutine_handle<promise_type> handle) noexcept : handle_(handle) {}
-    Generator(Generator&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    explicit Generator(std::coroutine_handle<promise_type> handle) noexcept
+        : handle_(handle) {}
+    Generator(Generator&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)) {}
 
     Generator& operator=(Generator&& other) noexcept {
         if (this != &other) {
@@ -79,12 +83,16 @@ public:
 
     [[nodiscard]] bool done() const noexcept { return !handle_ || handle_.done(); }
     [[nodiscard]] const T& value() const { return handle_.promise().current; }
+    [[nodiscard]] std::uint64_t yield_count() const noexcept {
+        return handle_ ? handle_.promise().yields : 0;
+    }
 
 private:
     std::coroutine_handle<promise_type> handle_;
 };
 
-/// Awaited after a Paused event. The solver resumes the frame explicitly.
+/// Awaited when a solar-system coroutine runs out of local work. The router
+/// resumes the frame explicitly when a gate of the system is touched.
 struct PauseAwaiter {
     [[nodiscard]] bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<>) const noexcept {}
@@ -93,68 +101,122 @@ struct PauseAwaiter {
 
 [[nodiscard]] inline PauseAwaiter pause_coroutine() noexcept { return {}; }
 
-/// Events emitted by the radio ring probe.
-struct RadioEvent {
-    enum class Type : std::uint8_t { Packet, Paused, RingDetected, Failed };
+enum class WaveDirection : std::uint8_t { Forward, Backward };
 
-    Type type = Type::Packet;
-    int tick = 0;
-    std::size_t left_cities = 0;
-    std::size_t right_cities = 0;
-    std::string left_packet;
-    std::string right_packet;
-    std::vector<std::uint32_t> ring;
+[[nodiscard]] constexpr std::string_view to_string(WaveDirection direction) noexcept {
+    return direction == WaveDirection::Forward ? "forward" : "backward";
+}
 
-    [[nodiscard]] std::size_t total_packet_size() const noexcept {
-        return left_packet.size() + right_packet.size();
+struct QueueEntry {
+    std::uint64_t f = 0;
+    std::uint64_t g = 0;
+    std::uint32_t node = 0;
+};
+
+struct QueueEntryGreater {
+    bool operator()(const QueueEntry& a, const QueueEntry& b) const noexcept {
+        if (a.f != b.f) {
+            return a.f > b.f;
+        }
+        if (a.g != b.g) {
+            return a.g > b.g;
+        }
+        return a.node > b.node;
     }
 };
 
-/// Two walkers start on the neighbours of ring.front() and move towards each
-/// other. Their route histories are encoded as std::string packets; after a
-/// timeout the coroutine pauses and can be woken by the exact solver.
-[[nodiscard]] Generator<RadioEvent> radio_ring_probe(std::vector<std::uint32_t> cycle,
-                                                     int timeout,
-                                                     int max_pauses);
-
-/// Small adapter that knows how to advance a probe through its explicit pause
-/// awaiter. The coroutine frame (including both std::string packets) survives.
-class RadioProbe {
-public:
-    explicit RadioProbe(Generator<RadioEvent> generator) : generator_(std::move(generator)) {}
-
-    bool next() { return generator_.next(); }
-    [[nodiscard]] bool done() const noexcept { return generator_.done(); }
-    [[nodiscard]] const RadioEvent& value() const { return generator_.value(); }
-
-    /// Called while suspended at the Paused yield. First resume enters the
-    /// co_await gate, second resume leaves it and runs to the next yield.
-    void wake() {
-        if (generator_.done()) {
-            return;
-        }
-        generator_.resume();
-        if (!generator_.done()) {
-            generator_.resume();
-        }
-    }
-
-private:
-    Generator<RadioEvent> generator_;
+struct GEntry {
+    std::uint64_t g = 0;
+    std::uint32_t node = 0;
 };
 
-/// Builds the packet of a leaf folded into its parent. `nested_packet` is the
-/// encoded set of excursions that already belong to the leaf.
-[[nodiscard]] std::string make_leaf_absorption_packet(std::uint32_t leaf,
-                                                      std::uint32_t parent,
-                                                      Weight weight,
-                                                      CityState state,
-                                                      std::string_view nested_packet);
+struct GEntryGreater {
+    bool operator()(const GEntry& a, const GEntry& b) const noexcept {
+        if (a.g != b.g) {
+            return a.g > b.g;
+        }
+        return a.node > b.node;
+    }
+};
 
-/// Stackless coroutine used for degree-1 dead ends.
-[[nodiscard]] Generator<std::string> fold_dead_end_coroutine(std::uint32_t leaf,
-                                                             std::uint32_t parent,
-                                                             Weight weight,
-                                                             std::string_view nested_packet);
+struct SystemEntry {
+    std::uint64_t f = 0;
+    std::size_t system = 0;
+};
+
+struct SystemEntryGreater {
+    bool operator()(const SystemEntry& a, const SystemEntry& b) const noexcept {
+        if (a.f != b.f) {
+            return a.f > b.f;
+        }
+        return a.system > b.system;
+    }
+};
+
+using SystemQueue =
+    std::priority_queue<QueueEntry, std::vector<QueueEntry>, QueueEntryGreater>;
+using SystemFHeap =
+    std::priority_queue<SystemEntry, std::vector<SystemEntry>, SystemEntryGreater>;
+
+struct WaveEvent {
+    enum class Kind : std::uint8_t { Expanded, Paused };
+    Kind kind = Kind::Paused;
+    WaveDirection direction = WaveDirection::Forward;
+    std::size_t system = 0;
+    std::uint32_t node = 0;
+    std::uint64_t g = 0;
+    std::uint64_t f = 0;
+};
+
+/// Shared state of one search direction. The per-system coroutines mutate this
+/// state, while the router inspects the open queues to decide what to wake.
+struct WaveContext {
+    WaveDirection direction = WaveDirection::Forward;
+    const Graph* graph = nullptr;
+    const RoutingMap* map = nullptr;
+    std::uint32_t origin = 0; ///< heuristic target (B for forward, A for backward)
+    std::uint64_t upper_bound = INF_COST;
+
+    /// Precomputed h(node) = ALT bound from node to `origin`. The router fills
+    /// this once per query so each relaxation is O(1) instead of O(landmarks).
+    const std::vector<std::uint64_t>* heuristic_table = nullptr;
+
+    std::vector<std::uint64_t> g;
+    std::vector<std::uint32_t> parent;
+    std::vector<std::uint8_t> closed;
+    std::vector<std::uint8_t> ignored_node;
+    std::vector<std::uint8_t> ignored_system;
+    std::vector<SystemActivity> activity;
+    std::vector<SystemQueue> queues;
+    /// Non-ignored systems. The coordinator scans only these queues instead of
+    /// all solar systems on every decision.
+    std::vector<std::size_t> visible_systems;
+    /// Lazy global heap of the best f value of every system queue.
+    SystemFHeap system_f;
+    std::priority_queue<GEntry, std::vector<GEntry>, GEntryGreater> open_by_g;
+    std::size_t expansions = 0;
+    std::size_t wakes = 0;
+
+    [[nodiscard]] std::uint64_t heuristic(std::uint32_t node) const;
+    void push(std::uint32_t node, std::uint64_t g_value);
+    void clean();
+    void clean_system(std::size_t system);
+    [[nodiscard]] std::uint64_t min_f();
+    [[nodiscard]] std::uint64_t min_g();
+    [[nodiscard]] bool has_open();
+};
+
+/// One coroutine per (direction, solar system). It expands local nodes in
+/// f = g + h order and suspends in co_await when its queue is empty. The caller
+/// resumes it with handle.resume() when a gate of its system is touched.
+[[nodiscard]] Generator<WaveEvent> wave_coro(WaveContext& context,
+                                             std::size_t system);
+
+/// Builds a point-to-point RoutePacket incrementally in the coroutine frame and
+/// yields it by move exactly once. All string ownership is by value, so no
+/// suspended frame can hold a dangling string_view.
+[[nodiscard]] Generator<RoutePacket> route_packet_coro(std::string label,
+                                                       std::vector<std::uint32_t> path,
+                                                       std::uint64_t energy);
 
 } // namespace city_tsp

@@ -5,27 +5,29 @@
 #include <utility>
 
 namespace city_tsp {
+namespace {
+
+void upsert_edge(std::vector<Edge>& list, std::uint32_t to, Weight weight) {
+    const auto position = std::lower_bound(
+        list.begin(), list.end(), to,
+        [](const Edge& edge, std::uint32_t node) { return edge.to < node; });
+    if (position != list.end() && position->to == to) {
+        position->weight = weight;
+        return;
+    }
+    list.insert(position, Edge{to, weight});
+}
+
+} // namespace
 
 Graph::Graph(std::vector<std::string> names)
     : names_(std::move(names)),
-      matrix_(names_.size(), std::vector<Weight>(names_.size(), INF)),
-      removed_(names_.size(), false),
-      active_count_(names_.size()) {
-    for (std::size_t i = 0; i < names_.size(); ++i) {
-        matrix_[i][i] = 0;
-    }
-}
+      adjacency_(names_.size()),
+      kinds_(names_.size(), NodeKind::Planet) {}
 
 void Graph::require_vertex(std::uint32_t v) const {
     if (static_cast<std::size_t>(v) >= names_.size()) {
-        throw std::out_of_range("city id is out of range");
-    }
-}
-
-void Graph::require_active(std::uint32_t v) const {
-    require_vertex(v);
-    if (removed_[v]) {
-        throw std::logic_error("city has already been collapsed");
+        throw std::out_of_range("node id is out of range");
     }
 }
 
@@ -37,7 +39,17 @@ const std::string& Graph::name(std::uint32_t v) const {
 Weight Graph::weight(std::uint32_t a, std::uint32_t b) const {
     require_vertex(a);
     require_vertex(b);
-    return matrix_[a][b];
+    if (a == b) {
+        return 0;
+    }
+    const std::vector<Edge>& list = adjacency_[a];
+    const auto position = std::lower_bound(
+        list.begin(), list.end(), b,
+        [](const Edge& edge, std::uint32_t node) { return edge.to < node; });
+    if (position != list.end() && position->to == b) {
+        return position->weight;
+    }
+    return INF;
 }
 
 bool Graph::has_edge(std::uint32_t a, std::uint32_t b) const noexcept {
@@ -45,78 +57,69 @@ bool Graph::has_edge(std::uint32_t a, std::uint32_t b) const noexcept {
         static_cast<std::size_t>(b) >= names_.size()) {
         return false;
     }
-    return matrix_[a][b] != INF;
-}
-
-bool Graph::is_removed(std::uint32_t v) const {
-    require_vertex(v);
-    return removed_[v];
+    if (a == b) {
+        return true;
+    }
+    const std::vector<Edge>& list = adjacency_[a];
+    const auto position = std::lower_bound(
+        list.begin(), list.end(), b,
+        [](const Edge& edge, std::uint32_t node) { return edge.to < node; });
+    return position != list.end() && position->to == b;
 }
 
 std::uint32_t Graph::degree(std::uint32_t v) const {
-    require_active(v);
-    std::uint32_t result = 0;
-    const auto n = static_cast<std::uint32_t>(names_.size());
-    for (std::uint32_t u = 0; u < n; ++u) {
-        if (!removed_[u] && u != v && matrix_[v][u] != INF) {
-            ++result;
-        }
-    }
-    return result;
+    require_vertex(v);
+    return static_cast<std::uint32_t>(adjacency_[v].size());
 }
 
-std::vector<std::uint32_t> Graph::active_vertices() const {
-    std::vector<std::uint32_t> result;
-    result.reserve(active_count_);
-    const auto n = static_cast<std::uint32_t>(names_.size());
-    for (std::uint32_t v = 0; v < n; ++v) {
-        if (!removed_[v]) {
-            result.push_back(v);
-        }
-    }
-    return result;
+const std::vector<Edge>& Graph::edges(std::uint32_t v) const {
+    require_vertex(v);
+    return adjacency_[v];
 }
 
 std::vector<std::uint32_t> Graph::neighbors(std::uint32_t v) const {
-    require_active(v);
+    const std::vector<Edge>& adjacency = edges(v);
     std::vector<std::uint32_t> result;
-    const auto n = static_cast<std::uint32_t>(names_.size());
-    for (std::uint32_t u = 0; u < n; ++u) {
-        if (!removed_[u] && u != v && matrix_[v][u] != INF) {
-            result.push_back(u);
-        }
+    result.reserve(adjacency.size());
+    for (const Edge& edge : adjacency) {
+        result.push_back(edge.to);
     }
     return result;
 }
 
 bool Graph::connected() const {
-    if (active_count_ == 0) {
+    if (names_.empty()) {
         return false;
     }
 
     std::vector<bool> seen(names_.size(), false);
     std::vector<std::uint32_t> stack;
-    const auto start = active_vertices().front();
-    seen[start] = true;
-    stack.push_back(start);
+    seen[0] = true;
+    stack.push_back(0);
     std::size_t visited = 0;
 
     while (!stack.empty()) {
         const std::uint32_t v = stack.back();
         stack.pop_back();
         ++visited;
-        for (const std::uint32_t u : neighbors(v)) {
-            if (!seen[u]) {
-                seen[u] = true;
-                stack.push_back(u);
+        for (const Edge& edge : adjacency_[v]) {
+            if (!seen[edge.to]) {
+                seen[edge.to] = true;
+                stack.push_back(edge.to);
             }
         }
     }
-    return visited == active_count_;
+    return visited == names_.size();
 }
 
-const std::vector<std::vector<Weight>>& Graph::matrix() const noexcept {
-    return matrix_;
+NodeKind Graph::kind(std::uint32_t v) const {
+    require_vertex(v);
+    return kinds_[v];
+}
+
+void Graph::set_kind(std::uint32_t v, NodeKind node_kind) {
+    require_vertex(v);
+    kinds_[v] = node_kind;
 }
 
 void Graph::set_edge(std::uint32_t a, std::uint32_t b, Weight w) {
@@ -128,14 +131,8 @@ void Graph::set_edge(std::uint32_t a, std::uint32_t b, Weight w) {
     if (w == INF) {
         throw std::invalid_argument("INF cannot be used as a real edge weight");
     }
-    matrix_[a][b] = w;
-    matrix_[b][a] = w;
-}
-
-void Graph::remove_vertex(std::uint32_t v) {
-    require_active(v);
-    removed_[v] = true;
-    --active_count_;
+    upsert_edge(adjacency_[a], b, w);
+    upsert_edge(adjacency_[b], a, w);
 }
 
 } // namespace city_tsp

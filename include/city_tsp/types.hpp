@@ -9,41 +9,79 @@ namespace city_tsp {
 
 using Weight = std::uint32_t;
 
-/// Sentinel for "there is no edge" in the adjacency matrix.
+/// Sentinel for "there is no channel" in the adjacency matrix.
 inline constexpr Weight INF = std::numeric_limits<Weight>::max();
 
-/// A ring larger than this is not handed to the exact solver.
-inline constexpr std::size_t MAX_RING_SIZE = 16;
+/// Sentinel for unreachable distances in 64-bit cost space.
+inline constexpr std::uint64_t INF_COST = std::numeric_limits<std::uint64_t>::max() / 4U;
 
-/// Edges shorter than this turn a degree-1 city into an absorbed suburb.
-inline constexpr Weight SUBURB_THRESHOLD = 5;
+/// A solar system may not contain more nodes than this by default.
+inline constexpr std::size_t MAX_CLUSTER_SIZE = 16;
 
-/// Radio ticks before an unfinished probe is paused.
-inline constexpr int RADIO_TIMEOUT = 3;
+/// Sentinel node id (used for "no parent").
+inline constexpr std::uint32_t NO_NODE = std::numeric_limits<std::uint32_t>::max();
 
-/// Finite-state machine of a city during graph reduction.
-enum class CityState : std::uint8_t {
-    Suburb,    ///< Short leaf absorbed into its parent city.
-    DeadEnd,   ///< Long leaf folded by the dead-end coroutine.
-    Active,    ///< Relay that participates in radio probing.
-    Paused,    ///< Coroutine frame suspended while an exact ring is solved.
-    Collapsed  ///< Folded into a meta node / ring.
+/// Role of a node in the star map.
+enum class NodeKind : std::uint8_t {
+    Planet,     ///< Ordinary node inside a solar system.
+    RelayGate,  ///< Long-range gateway joining solar systems.
+    Satellite   ///< Degree-1 leaf orbiting a planet.
 };
 
-[[nodiscard]] constexpr std::string_view to_string(CityState state) noexcept {
-    switch (state) {
-    case CityState::Suburb:
-        return "Suburb";
-    case CityState::DeadEnd:
-        return "DeadEnd";
-    case CityState::Active:
-        return "Active";
-    case CityState::Paused:
-        return "Paused";
-    case CityState::Collapsed:
-        return "Collapsed";
+[[nodiscard]] constexpr std::string_view to_string(NodeKind kind) noexcept {
+    switch (kind) {
+    case NodeKind::Planet:
+        return "Planet";
+    case NodeKind::RelayGate:
+        return "RelayGate";
+    case NodeKind::Satellite:
+        return "Satellite";
     }
     return "Unknown";
+}
+
+/// Lifecycle of one solar-system coroutine.
+enum class SystemActivity : std::uint8_t {
+    Unvisited,  ///< Coroutine created but never resumed.
+    Active,     ///< Coroutine has work in its local priority queue.
+    Paused,     ///< Coroutine is suspended in co_await, waiting for a gate.
+    Ignored,    ///< Pruned by the corridor bound; must never be woken.
+    Closed      ///< Coroutine finished or was deterministically shut down.
+};
+
+[[nodiscard]] constexpr std::string_view to_string(SystemActivity activity) noexcept {
+    switch (activity) {
+    case SystemActivity::Unvisited:
+        return "Unvisited";
+    case SystemActivity::Active:
+        return "Active";
+    case SystemActivity::Paused:
+        return "Paused";
+    case SystemActivity::Ignored:
+        return "Ignored";
+    case SystemActivity::Closed:
+        return "Closed";
+    }
+    return "Unknown";
+}
+
+/// Point-to-point routing status.
+enum class RouteStatus : std::uint8_t {
+    Success,      ///< A finite route was found.
+    Unreachable,  ///< No channel path exists.
+    Invalid       ///< The request itself was malformed.
+};
+
+[[nodiscard]] constexpr std::string_view to_string(RouteStatus status) noexcept {
+    switch (status) {
+    case RouteStatus::Success:
+        return "success";
+    case RouteStatus::Unreachable:
+        return "unreachable";
+    case RouteStatus::Invalid:
+        return "invalid";
+    }
+    return "unknown";
 }
 
 } // namespace city_tsp
