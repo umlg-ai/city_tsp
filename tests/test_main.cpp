@@ -3,10 +3,12 @@
 #include "city_tsp/map.hpp"
 #include "city_tsp/packet.hpp"
 #include "city_tsp/router.hpp"
+#include "city_tsp/storage.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -356,6 +358,22 @@ void test_interstellar_pruning() {
     CHECK(satellite_route.energy == dijkstra_distance(graph, 37, 40));
     CHECK(satellite_route.path.front() == 37);
     CHECK(satellite_route.path.back() == 40);
+
+    // Optional two-worker bidirectional search and lazy packet encoding.
+    city_tsp::RouteOptions parallel;
+    parallel.parallel_bidirectional = true;
+    const city_tsp::RouteResult parallel_route = router.route(0, 31, parallel);
+    CHECK(parallel_route.success());
+    CHECK(parallel_route.energy == reference);
+    CHECK(parallel_route.path == result.path);
+
+    city_tsp::RouteOptions no_packet;
+    no_packet.build_packet = false;
+    const city_tsp::RouteResult lazy = router.route(0, 31, no_packet);
+    CHECK(lazy.success());
+    CHECK(lazy.energy == reference);
+    CHECK(lazy.path == result.path);
+    CHECK(lazy.packet.empty());
 }
 
 void test_dense_cluster_20() {
@@ -566,6 +584,114 @@ void test_deep_packet_lifecycle_10000() {
     CHECK((city_tsp::expand_route(decoded) == std::vector<std::uint32_t>{42}));
 }
 
+void test_smap_roundtrip_and_corruption() {
+    const city_tsp::Graph graph = build_same_system_graph();
+    const city_tsp::Router original(graph);
+
+    const std::string bytes = city_tsp::serialize_smap(graph, original.map());
+    CHECK(bytes.size() > 40U);
+    CHECK(bytes.compare(0, 4, "SMAP") == 0);
+
+    city_tsp::LoadedStarMap loaded = city_tsp::deserialize_smap(bytes);
+    CHECK(loaded.graph.size() == graph.size());
+    CHECK(loaded.map.system_count() == original.map().system_count());
+    CHECK(loaded.map.gate_count() == original.map().gate_count());
+
+    city_tsp::Router restored(loaded.graph, std::move(loaded.map));
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs = {
+        {0, 2}, {0, 13}, {4, 12}, {10, 11}, {0, 9}, {13, 14}};
+    for (const auto& [from, to] : pairs) {
+        const city_tsp::RouteResult before = original.route(from, to);
+        const city_tsp::RouteResult after = restored.route(from, to);
+        CHECK(before.success() == after.success());
+        CHECK(before.energy == after.energy);
+        CHECK(before.path == after.path);
+        CHECK(after.energy == dijkstra_distance(graph, from, to));
+    }
+
+    std::string bad_magic = bytes;
+    bad_magic[0] = 'X';
+    CHECK(throws_runtime_error(
+        [&bad_magic] { static_cast<void>(city_tsp::deserialize_smap(bad_magic)); }));
+
+    std::string truncated = bytes;
+    truncated.resize(bytes.size() / 2U);
+    CHECK(throws_runtime_error(
+        [&truncated] { static_cast<void>(city_tsp::deserialize_smap(truncated)); }));
+
+    CHECK(throws_runtime_error([] {
+        static_cast<void>(city_tsp::deserialize_smap(std::string_view{}));
+    }));
+
+    std::string bad_checksum = bytes;
+    bad_checksum.back() = static_cast<char>(bad_checksum.back() ^ 0x5A);
+    CHECK(throws_runtime_error([&bad_checksum] {
+        static_cast<void>(city_tsp::deserialize_smap(bad_checksum));
+    }));
+
+    // File helpers use the same encoder/decoder.
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "city_tsp_tests";
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path path = directory / "roundtrip.smap";
+    city_tsp::save_smap(path.string(), graph, original.map());
+    city_tsp::LoadedStarMap from_disk = city_tsp::load_smap(path.string());
+    city_tsp::Router disk_router(from_disk.graph, std::move(from_disk.map));
+    const city_tsp::RouteResult disk_route = disk_router.route(0, 9);
+    CHECK(disk_route.success());
+    CHECK(disk_route.energy == dijkstra_distance(graph, 0, 9));
+
+    // Hand-written text format: dump, parse, and rebuild the routing map.
+    const std::string text = city_tsp::dump_star_map_text(graph);
+    const city_tsp::Graph reparsed = city_tsp::parse_star_map_text(text);
+    CHECK(reparsed.size() == graph.size());
+    CHECK(reparsed.weight(0, 1) == graph.weight(0, 1));
+    CHECK(reparsed.kind(10) == city_tsp::NodeKind::RelayGate);
+    const city_tsp::Router text_router(reparsed);
+    const city_tsp::RouteResult text_route = text_router.route(0, 2);
+    CHECK(text_route.success());
+    CHECK(text_route.energy == 4);
+    CHECK((text_route.path == std::vector<std::uint32_t>{0, 1, 2}));
+
+    CHECK(throws_runtime_error([] {
+        static_cast<void>(city_tsp::parse_star_map_text("NOT A MAP"));
+    }));
+}
+
+void test_route_batch() {
+    const city_tsp::Graph graph = build_interstellar_graph();
+    const city_tsp::Router router(graph);
+
+    std::vector<city_tsp::RouteRequest> requests;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        requests.push_back(city_tsp::RouteRequest{i, 40U - i});
+        requests.push_back(city_tsp::RouteRequest{i * 4U, i * 4U + 7U});
+    }
+    requests.push_back(city_tsp::RouteRequest{5, 5});
+    requests.push_back(city_tsp::RouteRequest{41, 0});
+
+    const std::vector<city_tsp::RouteResult> results = router.route_batch(requests);
+    CHECK(results.size() == requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        const city_tsp::RouteRequest& request = requests[i];
+        const city_tsp::RouteResult& result = results[i];
+        if (request.from >= graph.size() || request.to >= graph.size()) {
+            CHECK(result.status == city_tsp::RouteStatus::Invalid);
+            continue;
+        }
+        const std::uint64_t reference =
+            dijkstra_distance(graph, request.from, request.to);
+        CHECK(result.success());
+        if (result.success()) {
+            CHECK(result.energy == reference);
+            CHECK(route_energy(graph, result.path) == result.energy);
+            CHECK(!result.packet.empty());
+        }
+    }
+
+    CHECK(router.route_batch({}).empty());
+}
+
 } // namespace
 
 int main() {
@@ -577,6 +703,8 @@ int main() {
     test_long_chain_300();
     test_disconnected_unreachable();
     test_deep_packet_lifecycle_10000();
+    test_smap_roundtrip_and_corruption();
+    test_route_batch();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test assertion(s) failed\n";

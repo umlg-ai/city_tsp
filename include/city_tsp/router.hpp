@@ -6,10 +6,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace city_tsp {
+
+class StarThreadPool;
+struct SearchScratchpad;
 
 struct RouteStats {
     std::size_t expanded_nodes = 0;
@@ -37,19 +42,61 @@ struct RouteResult {
     [[nodiscard]] bool success() const noexcept { return status == RouteStatus::Success; }
 };
 
+/// Optional per-query switches.
+struct RouteOptions {
+    /// Encode the final LEB128 packet once the meeting point is known. The
+    /// search itself only stores parent indices, never partial packets.
+    bool build_packet = true;
+    /// Resume the forward and backward waves on two pool workers for far
+    /// inter-system queries. Batch routing always uses the sequential loop.
+    bool parallel_bidirectional = false;
+};
+
+struct RouteRequest {
+    std::uint32_t from = 0;
+    std::uint32_t to = 0;
+};
+
 /// Hierarchical point-to-point router. The map is precomputed once in the
 /// constructor; every route() call reuses the local shortest paths and the ALT
-/// landmark tables.
+/// landmark tables. Per-query scratch state is generation-stamped, so no O(N)
+/// clearing is needed between queries.
 class Router {
 public:
     explicit Router(const Graph& graph, const MapOptions& options = {});
 
+    /// Wraps an already precomputed map (for example one loaded from `.smap`).
+    /// `map.graph()` must refer to `graph`.
+    Router(const Graph& graph, RoutingMap map);
+
+    ~Router();
+
+    Router(const Router&) = delete;
+    Router& operator=(const Router&) = delete;
+
     [[nodiscard]] RouteResult route(std::uint32_t from, std::uint32_t to) const;
+    [[nodiscard]] RouteResult route(std::uint32_t from, std::uint32_t to,
+                                    const RouteOptions& options) const;
+    [[nodiscard]] RouteResult route(std::uint32_t from, std::uint32_t to,
+                                    SearchScratchpad& scratch,
+                                    const RouteOptions& options = {}) const;
+
+    /// Runs all requests through the worker pool. Results keep the input order.
+    [[nodiscard]] std::vector<RouteResult> route_batch(
+        const std::vector<RouteRequest>& queries) const;
+
     [[nodiscard]] const RoutingMap& map() const noexcept { return map_; }
     [[nodiscard]] const Graph& graph() const noexcept { return graph_; }
 
 private:
+    [[nodiscard]] RouteResult route_impl(std::uint32_t from, std::uint32_t to,
+                                         SearchScratchpad& scratch,
+                                         const RouteOptions& options) const;
+    [[nodiscard]] StarThreadPool& ensure_pool() const;
+
     const Graph& graph_;
+    mutable std::unique_ptr<StarThreadPool> pool_;
+    mutable std::once_flag pool_once_;
     RoutingMap map_;
 };
 

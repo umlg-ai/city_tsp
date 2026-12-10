@@ -1,6 +1,8 @@
 #include "city_tsp/router.hpp"
 
 #include "city_tsp/coroutine.hpp"
+#include "city_tsp/scratchpad.hpp"
+#include "city_tsp/thread_pool.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -37,22 +39,22 @@ namespace {
 [[nodiscard]] std::size_t pick_system(WaveContext& context,
                                       std::uint64_t& top_f) {
     top_f = INF_COST;
-    while (!context.system_f.empty()) {
-        const SystemEntry entry = context.system_f.top();
+    while (!context.system_f->empty()) {
+        const SystemEntry entry = context.system_f->top();
         context.clean_system(entry.system);
-        const SystemQueue& queue = context.queues[entry.system];
+        const SystemQueue& queue = (*context.queues)[entry.system];
         if (queue.empty()) {
-            context.system_f.pop();
+            context.system_f->pop();
             continue;
         }
         if (queue.top().f != entry.f) {
-            context.system_f.pop();
+            context.system_f->pop();
             continue;
         }
         top_f = entry.f;
         return entry.system;
     }
-    return context.queues.size();
+    return context.queues->size();
 }
 
 struct ResumeOutcome {
@@ -79,12 +81,69 @@ void mark_same_system_activity(std::vector<SystemActivity>& activity,
     }
 }
 
+SearchScratchpad& local_scratchpad() {
+    thread_local SearchScratchpad scratch;
+    return scratch;
+}
+
 } // namespace
 
 Router::Router(const Graph& graph, const MapOptions& options)
-    : graph_(graph), map_(RoutingMap::build(graph, options)) {}
+    : graph_(graph),
+      pool_(graph.size() >= 512U ? std::make_unique<StarThreadPool>() : nullptr),
+      map_(RoutingMap::build(graph, options, pool_.get())) {}
+
+Router::Router(const Graph& graph, RoutingMap map)
+    : graph_(graph), map_(std::move(map)) {
+    if (&map_.graph() != &graph) {
+        throw std::invalid_argument("router: map belongs to a different graph");
+    }
+}
+
+Router::~Router() = default;
+
+StarThreadPool& Router::ensure_pool() const {
+    std::call_once(pool_once_, [this] {
+        if (!pool_) {
+            pool_ = std::make_unique<StarThreadPool>();
+        }
+    });
+    return *pool_;
+}
 
 RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
+    return route_impl(from, to, local_scratchpad(), RouteOptions{});
+}
+
+RouteResult Router::route(std::uint32_t from, std::uint32_t to,
+                          const RouteOptions& options) const {
+    return route_impl(from, to, local_scratchpad(), options);
+}
+
+RouteResult Router::route(std::uint32_t from, std::uint32_t to,
+                          SearchScratchpad& scratch,
+                          const RouteOptions& options) const {
+    return route_impl(from, to, scratch, options);
+}
+
+std::vector<RouteResult> Router::route_batch(
+    const std::vector<RouteRequest>& queries) const {
+    std::vector<RouteResult> results(queries.size());
+    if (queries.empty()) {
+        return results;
+    }
+    StarThreadPool& pool = ensure_pool();
+    pool.run_batch(queries.size(), [&](unsigned worker, std::size_t index) {
+        results[index] = route_impl(queries[index].from, queries[index].to,
+                                    pool.worker_scratchpad(worker),
+                                    RouteOptions{});
+    });
+    return results;
+}
+
+RouteResult Router::route_impl(std::uint32_t from, std::uint32_t to,
+                               SearchScratchpad& scratch,
+                               const RouteOptions& options) const {
     RouteResult result;
     const std::size_t n = graph_.size();
     const std::size_t system_count = map_.system_count();
@@ -99,16 +158,23 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
             return result;
         }
 
+        // Generation stamps make this O(1); the scratchpad is reused across
+        // queries on the same thread / pool worker.
+        scratch.begin_query(n, system_count);
+
         if (from == to) {
-            auto packet_coro = route_packet_coro("ROUTE", {from}, 0);
-            if (!packet_coro.next()) {
-                throw std::runtime_error("route packet coroutine produced no packet");
-            }
             result.status = RouteStatus::Success;
             result.path = {from};
-            result.packet = encode_packet(packet_coro.value());
-            result.stats.packet_bytes = result.packet.size();
             result.message = "ok (zero-length route)";
+            if (options.build_packet) {
+                auto packet_coro = route_packet_coro("ROUTE", {from}, 0);
+                if (!packet_coro.next()) {
+                    throw std::runtime_error(
+                        "route packet coroutine produced no packet");
+                }
+                result.packet = encode_packet(packet_coro.value());
+                result.stats.packet_bytes = result.packet.size();
+            }
             return result;
         }
 
@@ -152,15 +218,18 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 throw std::runtime_error("route: reconstructed energy mismatch");
             }
 
-            auto packet_coro = route_packet_coro("ROUTE", path, total);
-            if (!packet_coro.next()) {
-                throw std::runtime_error("route packet coroutine produced no packet");
-            }
-            const RoutePacket packet = packet_coro.value();
-            result.packet = encode_packet(packet);
             result.path = std::move(path);
             result.energy = total;
-            result.stats.packet_bytes = result.packet.size();
+            if (options.build_packet) {
+                auto packet_coro =
+                    route_packet_coro("ROUTE", result.path, total);
+                if (!packet_coro.next()) {
+                    throw std::runtime_error(
+                        "route packet coroutine produced no packet");
+                }
+                result.packet = encode_packet(packet_coro.value());
+                result.stats.packet_bytes = result.packet.size();
+            }
             result.status = RouteStatus::Success;
             result.message = "ok";
         };
@@ -269,17 +338,8 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
 
         // 4. Mark nodes and whole systems that cannot belong to a corridor no
         //    longer than the direct-flight upper bound. Ignored systems are
-        //    never woken by the wave coroutines.
-        //
-        //    Whole systems are screened first with a conservative bound that
-        //    only needs each system's own local distance table. Exact ALT
-        //    bounds are then materialised for the small set of surviving
-        //    systems, so per-query work does not scan every node against every
-        //    landmark.
-        std::vector<std::uint64_t> h_from_target(n, 0);
-        std::vector<std::uint64_t> h_from_start(n, 0);
-        std::vector<std::uint8_t> ignored_node(n, 0);
-        std::vector<std::uint8_t> ignored_system(system_count, 0);
+        //    never woken by the wave coroutines. All marks are generation
+        //    stamps, so nothing has to be cleared for the next query.
         std::size_t nodes_ignored = 0;
         std::size_t pruned_systems = 0;
 
@@ -352,10 +412,10 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
             if (sid != *start_system && sid != *target_system &&
                 can_ignore_system(info)) {
                 for (const std::uint32_t node : info.nodes) {
-                    ignored_node[node] = 1;
+                    scratch.ignore_node(node);
                     ++nodes_ignored;
                 }
-                ignored_system[sid] = 1;
+                scratch.ignore_system(sid);
                 ++pruned_systems;
                 continue;
             }
@@ -377,11 +437,11 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                     best_start = std::max(best_start, diff_start);
                     best_target = std::max(best_target, diff_target);
                 }
-                h_from_start[node] = best_start;
-                h_from_target[node] = best_target;
+                scratch.h_backward[node] = best_start;
+                scratch.h_forward[node] = best_target;
                 if (node != start && node != target &&
                     sat_add(best_start, best_target) > upper_bound) {
-                    ignored_node[node] = 1;
+                    scratch.ignore_node(node);
                     ++nodes_ignored;
                 }
             }
@@ -389,24 +449,24 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
             if (sid != *start_system && sid != *target_system) {
                 bool all_pruned = true;
                 for (const std::uint32_t node : info.nodes) {
-                    if (ignored_node[node] == 0U) {
+                    if (!scratch.node_ignored(node)) {
                         all_pruned = false;
                         break;
                     }
                 }
                 if (all_pruned) {
-                    ignored_system[sid] = 1;
+                    scratch.ignore_system(sid);
                     ++pruned_systems;
                 }
             }
         }
         result.stats.nodes_ignored = nodes_ignored;
 
-        std::vector<std::size_t> visible_systems;
-        visible_systems.reserve(system_count);
+        scratch.visible_systems.clear();
+        scratch.visible_systems.reserve(system_count);
         for (std::size_t sid = 0; sid < system_count; ++sid) {
-            if (ignored_system[sid] == 0U) {
-                visible_systems.push_back(sid);
+            if (!scratch.system_ignored(sid)) {
+                scratch.visible_systems.push_back(sid);
             }
         }
 
@@ -416,15 +476,18 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         forward.map = &map_;
         forward.origin = target;
         forward.upper_bound = upper_bound;
-        forward.heuristic_table = &h_from_target;
-        forward.g.assign(n, INF_COST);
-        forward.parent.assign(n, NO_NODE);
-        forward.closed.assign(n, 0);
-        forward.ignored_node = ignored_node;
-        forward.ignored_system = ignored_system;
-        forward.activity.assign(system_count, SystemActivity::Unvisited);
-        forward.queues.resize(system_count);
-        forward.visible_systems = visible_systems;
+        forward.heuristic_table = &scratch.h_forward;
+        forward.g = scratch.g_forward.data();
+        forward.parent = scratch.parent_forward.data();
+        forward.closed = scratch.node_state_forward.data();
+        forward.activity = scratch.system_state_forward.data();
+        forward.ignored_node = scratch.ignored_node.data();
+        forward.ignored_system = scratch.ignored_system.data();
+        forward.node_stamp = scratch.node_stamp_forward.data();
+        forward.generation = scratch.generation;
+        forward.queues = &scratch.queues_forward;
+        forward.system_f = &scratch.system_f_forward;
+        forward.open_by_g = &scratch.open_forward;
 
         WaveContext backward;
         backward.direction = WaveDirection::Backward;
@@ -432,36 +495,46 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         backward.map = &map_;
         backward.origin = start;
         backward.upper_bound = upper_bound;
-        backward.heuristic_table = &h_from_start;
-        backward.g.assign(n, INF_COST);
-        backward.parent.assign(n, NO_NODE);
-        backward.closed.assign(n, 0);
-        backward.ignored_node = ignored_node;
-        backward.ignored_system = ignored_system;
-        backward.activity.assign(system_count, SystemActivity::Unvisited);
-        backward.queues.resize(system_count);
-        backward.visible_systems = visible_systems;
+        backward.heuristic_table = &scratch.h_backward;
+        backward.g = scratch.g_backward.data();
+        backward.parent = scratch.parent_backward.data();
+        backward.closed = scratch.node_state_backward.data();
+        backward.activity = scratch.system_state_backward.data();
+        backward.ignored_node = scratch.ignored_node.data();
+        backward.ignored_system = scratch.ignored_system.data();
+        backward.node_stamp = scratch.node_stamp_backward.data();
+        backward.generation = scratch.generation;
+        backward.queues = &scratch.queues_backward;
+        backward.system_f = &scratch.system_f_backward;
+        backward.open_by_g = &scratch.open_backward;
 
         for (std::size_t sid = 0; sid < system_count; ++sid) {
-            if (ignored_system[sid] != 0U) {
+            if (scratch.system_ignored(sid)) {
                 forward.activity[sid] = SystemActivity::Ignored;
                 backward.activity[sid] = SystemActivity::Ignored;
+            } else {
+                forward.activity[sid] = SystemActivity::Unvisited;
+                backward.activity[sid] = SystemActivity::Unvisited;
             }
         }
 
         forward.g[start] = 0;
         forward.parent[start] = NO_NODE;
+        forward.closed[start] = 0;
+        forward.mark_visited(start);
         forward.activity[*start_system] = SystemActivity::Active;
         forward.push(start, 0);
 
         backward.g[target] = 0;
         backward.parent[target] = NO_NODE;
+        backward.closed[target] = 0;
+        backward.mark_visited(target);
         backward.activity[*target_system] = SystemActivity::Active;
         backward.push(target, 0);
 
         std::vector<std::optional<Generator<WaveEvent>>> forward_generators(system_count);
         std::vector<std::optional<Generator<WaveEvent>>> backward_generators(system_count);
-        for (const std::size_t sid : visible_systems) {
+        for (const std::size_t sid : scratch.visible_systems) {
             forward_generators[sid].emplace(wave_coro(forward, sid));
             backward_generators[sid].emplace(wave_coro(backward, sid));
         }
@@ -471,7 +544,7 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
         std::size_t meeting_updates = 0;
 
         const auto update_meeting = [&](std::uint32_t node) {
-            if (forward.g[node] == INF_COST || backward.g[node] == INF_COST) {
+            if (!forward.visited(node) || !backward.visited(node)) {
                 return;
             }
             const std::uint64_t candidate = sat_add(forward.g[node], backward.g[node]);
@@ -484,7 +557,7 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
 
         // Start every non-ignored coroutine. Systems without work stop in
         // co_await (Paused); the source and target systems emit one expansion.
-        for (const std::size_t sid : visible_systems) {
+        for (const std::size_t sid : scratch.visible_systems) {
             if (forward_generators[sid]) {
                 const ResumeOutcome outcome = resume_wave(*forward_generators[sid]);
                 if (outcome.yielded) {
@@ -528,6 +601,34 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 break;
             }
 
+            const bool can_parallel =
+                options.parallel_bidirectional &&
+                top_forward != INF_COST && top_backward != INF_COST &&
+                sid_forward < system_count && sid_backward < system_count &&
+                forward_generators[sid_forward].has_value() &&
+                backward_generators[sid_backward].has_value();
+            if (can_parallel) {
+                ResumeOutcome forward_outcome;
+                ResumeOutcome backward_outcome;
+                StarThreadPool& pool = ensure_pool();
+                pool.run_batch(2, [&](unsigned, std::size_t index) {
+                    if (index == 0) {
+                        forward_outcome =
+                            resume_wave(*forward_generators[sid_forward]);
+                    } else {
+                        backward_outcome =
+                            resume_wave(*backward_generators[sid_backward]);
+                    }
+                });
+                if (forward_outcome.yielded) {
+                    update_meeting(forward_outcome.event.node);
+                }
+                if (backward_outcome.yielded) {
+                    update_meeting(backward_outcome.event.node);
+                }
+                continue;
+            }
+
             bool go_forward = true;
             if (top_forward == INF_COST) {
                 go_forward = false;
@@ -540,7 +641,8 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 go_forward = top_forward < top_backward;
             }
 
-            auto& generators = go_forward ? forward_generators : backward_generators;
+            auto& generators =
+                go_forward ? forward_generators : backward_generators;
             const std::size_t sid = go_forward ? sid_forward : sid_backward;
             if (sid >= system_count || !generators[sid]) {
                 break;
@@ -558,14 +660,18 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
                 result.stats.expanded_nodes =
                     forward.expansions + backward.expansions;
                 finalise_path(std::move(same_system_path), same_system_fallback);
-                result.forward_systems = forward.activity;
-                result.backward_systems = backward.activity;
+                result.forward_systems.assign(
+                    forward.activity, forward.activity + system_count);
+                result.backward_systems.assign(
+                    backward.activity, backward.activity + system_count);
                 return result;
             }
             result.status = RouteStatus::Unreachable;
             result.message = "route: no channel path between endpoints";
-            result.forward_systems = forward.activity;
-            result.backward_systems = backward.activity;
+            result.forward_systems.assign(forward.activity,
+                                          forward.activity + system_count);
+            result.backward_systems.assign(backward.activity,
+                                           backward.activity + system_count);
             result.stats.systems_pruned = pruned_systems;
             result.stats.expanded_nodes = forward.expansions + backward.expansions;
             return result;
@@ -631,8 +737,10 @@ RouteResult Router::route(std::uint32_t from, std::uint32_t to) const {
             }
         }
         result.stats.systems_paused = paused;
-        result.forward_systems = forward.activity;
-        result.backward_systems = backward.activity;
+        result.forward_systems.assign(forward.activity,
+                                      forward.activity + system_count);
+        result.backward_systems.assign(backward.activity,
+                                       backward.activity + system_count);
         return result;
     } catch (const std::exception& error) {
         result.status = RouteStatus::Invalid;

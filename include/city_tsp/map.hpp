@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace city_tsp {
@@ -13,6 +15,18 @@ namespace city_tsp {
 struct MapOptions {
     std::size_t max_cluster_size = MAX_CLUSTER_SIZE;
 };
+
+class RoutingMap;
+struct LoadedStarMap;
+class StarThreadPool;
+
+/// Serialises / parses only the map-specific section of a `.smap` file. The
+/// graph section is handled by `storage.cpp`; keeping this split avoids a
+/// second copy of the adjacency data inside `RoutingMap`.
+[[nodiscard]] std::string encode_smap_map(const RoutingMap& map);
+[[nodiscard]] RoutingMap decode_smap_map(const Graph& graph,
+                                         const MapOptions& options,
+                                         std::string_view bytes);
 
 /// One solar system: a dense local cluster with zero or more relay gates.
 struct SolarSystemInfo {
@@ -34,7 +48,8 @@ struct SolarSystemInfo {
 class RoutingMap {
 public:
     [[nodiscard]] static RoutingMap build(const Graph& graph,
-                                          const MapOptions& options = {});
+                                          const MapOptions& options = {},
+                                          StarThreadPool* pool = nullptr);
 
     [[nodiscard]] const Graph& graph() const noexcept { return *graph_; }
     [[nodiscard]] const MapOptions& options() const noexcept { return options_; }
@@ -71,6 +86,12 @@ public:
 
 private:
     RoutingMap(const Graph& graph, MapOptions options);
+
+    friend struct LoadedStarMap;
+    friend std::string encode_smap_map(const RoutingMap& map);
+    friend RoutingMap decode_smap_map(const Graph& graph,
+                                      const MapOptions& options,
+                                      std::string_view bytes);
 
     const Graph* graph_ = nullptr;
     MapOptions options_{};

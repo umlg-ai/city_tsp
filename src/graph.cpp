@@ -25,6 +25,46 @@ Graph::Graph(std::vector<std::string> names)
       adjacency_(names_.size()),
       kinds_(names_.size(), NodeKind::Planet) {}
 
+Graph Graph::from_adjacency(std::vector<std::string> names,
+                            std::vector<std::vector<Edge>> adjacency,
+                            std::vector<NodeKind> kinds) {
+    if (adjacency.size() != names.size() || kinds.size() != names.size()) {
+        throw std::invalid_argument("graph: inconsistent part sizes");
+    }
+    const std::uint32_t n = static_cast<std::uint32_t>(names.size());
+    for (std::uint32_t v = 0; v < n; ++v) {
+        std::vector<Edge>& list = adjacency[v];
+        std::sort(list.begin(), list.end(),
+                  [](const Edge& a, const Edge& b) { return a.to < b.to; });
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const Edge& edge = list[i];
+            if (edge.to >= n || edge.to == v) {
+                throw std::invalid_argument("graph: invalid adjacency target");
+            }
+            if (edge.weight == INF) {
+                throw std::invalid_argument("graph: INF cannot be an edge weight");
+            }
+            if (i > 0 && list[i - 1U].to == edge.to) {
+                throw std::invalid_argument("graph: duplicate adjacency entry");
+            }
+            const std::vector<Edge>& reverse = adjacency[edge.to];
+            const auto position = std::lower_bound(
+                reverse.begin(), reverse.end(), v,
+                [](const Edge& candidate, std::uint32_t node) {
+                    return candidate.to < node;
+                });
+            if (position == reverse.end() || position->to != v ||
+                position->weight != edge.weight) {
+                throw std::invalid_argument("graph: asymmetric adjacency");
+            }
+        }
+    }
+    Graph graph(std::move(names));
+    graph.adjacency_ = std::move(adjacency);
+    graph.kinds_ = std::move(kinds);
+    return graph;
+}
+
 void Graph::require_vertex(std::uint32_t v) const {
     if (static_cast<std::size_t>(v) >= names_.size()) {
         throw std::out_of_range("node id is out of range");

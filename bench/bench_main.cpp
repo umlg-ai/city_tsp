@@ -1,4 +1,6 @@
 #include "city_tsp/router.hpp"
+#include "city_tsp/storage.hpp"
+#include "city_tsp/thread_pool.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -7,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -349,6 +352,26 @@ int main() {
     const double init_ms =
         std::chrono::duration<double, std::milli>(init_end - init_start).count();
 
+    // Persist the fully precomputed map and measure a cold load. The loader
+    // restores the ALT potentials and gate tables, so it never runs Dijkstra.
+    const std::filesystem::path smap_directory =
+        std::filesystem::temp_directory_path() / "city_tsp_bench";
+    std::filesystem::create_directories(smap_directory);
+    const std::filesystem::path smap_path = smap_directory / "galaxy.smap";
+    const std::string serialized = city_tsp::serialize_smap(galaxy.graph, router.map());
+    city_tsp::save_smap(smap_path.string(), galaxy.graph, router.map());
+
+    const auto load_start = Clock::now();
+    city_tsp::LoadedStarMap loaded = city_tsp::load_smap(smap_path.string());
+    const auto load_end = Clock::now();
+    const double load_ms =
+        std::chrono::duration<double, std::milli>(load_end - load_start).count();
+    const double smap_mib =
+        static_cast<double>(serialized.size()) / (1024.0 * 1024.0);
+
+    city_tsp::Router loaded_router(loaded.graph, std::move(loaded.map));
+    std::cout << "smap: " << smap_mib << " MiB at " << smap_path.string() << '\n';
+
     const std::vector<Query> queries = make_queries(galaxy);
     if (queries.size() != kQueries) {
         std::cerr << "unexpected query count\n";
@@ -434,6 +457,43 @@ int main() {
         }
     }
 
+    // Batch routing: the pool keeps one scratchpad per worker, so every query
+    // runs without locks. Warm the pool first, then measure throughput.
+    std::vector<city_tsp::RouteRequest> requests;
+    requests.reserve(kQueries);
+    for (const Query& query : queries) {
+        requests.push_back(city_tsp::RouteRequest{query.from, query.to});
+    }
+    const std::vector<city_tsp::RouteRequest> warmup(requests.begin(), requests.begin() + 20);
+    static_cast<void>(loaded_router.route_batch(warmup));
+
+    const auto batch_start = Clock::now();
+    const std::vector<RouteResult> batch_results =
+        loaded_router.route_batch(requests);
+    const auto batch_end = Clock::now();
+    const double batch_ms =
+        std::chrono::duration<double, std::milli>(batch_end - batch_start).count();
+
+    if (batch_results.size() != kQueries) {
+        std::cerr << "route_batch returned an unexpected result count\n";
+        return 1;
+    }
+    for (std::size_t i = 0; i < kQueries; ++i) {
+        const ReferenceResult reference =
+            reference_dijkstra(galaxy.graph, queries[i].from, queries[i].to);
+        if (!batch_results[i].success() ||
+            batch_results[i].energy != reference.distance) {
+            std::cerr << "batch energy mismatch for query " << i << '\n';
+            return 1;
+        }
+    }
+
+    const double sequential_ms =
+        std::accumulate(router_times.begin(), router_times.end(), 0.0) / 1000.0;
+    const double batch_qps = batch_ms > 0.0 ? static_cast<double>(kQueries) / (batch_ms / 1000.0) : 0.0;
+    const double batch_speedup = batch_ms > 0.0 ? sequential_ms / batch_ms : 0.0;
+    const unsigned workers = city_tsp::StarThreadPool::default_worker_count();
+
     if (std::getenv("CITY_TSP_BENCH_DEBUG") != nullptr) {
         std::vector<std::size_t> order(router_times.size());
         std::iota(order.begin(), order.end(), std::size_t{0});
@@ -488,6 +548,11 @@ int main() {
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "galaxy generation: " << generation_ms << " ms\n";
     std::cout << "RoutingMap init (local paths + ALT): " << init_ms << " ms\n";
+    std::cout << "smap load from disk: " << load_ms << " ms"
+              << " (" << (load_ms > 0.0 ? init_ms / load_ms : 0.0)
+              << "x faster than init)\n";
+    std::cout << "route_batch: " << batch_qps << " queries/s on " << workers
+              << " workers, speedup " << batch_speedup << "x vs single-threaded\n";
     std::cout << "queries: " << kQueries << " (40% short, 30% medium, 30% long)\n\n";
 
     std::cout << std::left << std::setw(28) << "metric" << std::right << std::setw(14)

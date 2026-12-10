@@ -39,7 +39,7 @@ void WaveContext::push(std::uint32_t node, std::uint64_t g_value) {
     if (!system_id) {
         return;
     }
-    if (ignored_node[node] != 0U || ignored_system[*system_id] != 0U) {
+    if (node_ignored(node) || system_ignored(*system_id)) {
         return;
     }
     const std::uint64_t h = heuristic(node);
@@ -50,13 +50,13 @@ void WaveContext::push(std::uint32_t node, std::uint64_t g_value) {
     if (f > upper_bound) {
         return;
     }
-    queues[*system_id].push(QueueEntry{f, g_value, node});
-    system_f.push(SystemEntry{f, *system_id});
-    open_by_g.push(GEntry{g_value, node});
+    (*queues)[*system_id].push(QueueEntry{f, g_value, node});
+    system_f->push(SystemEntry{f, *system_id});
+    open_by_g->push(GEntry{g_value, node});
 }
 
 void WaveContext::clean_system(std::size_t sid) {
-    SystemQueue& queue = queues[sid];
+    SystemQueue& queue = (*queues)[sid];
     while (!queue.empty()) {
         const QueueEntry& top = queue.top();
         if (top.g == g[top.node] && closed[top.node] == 0U) {
@@ -67,25 +67,25 @@ void WaveContext::clean_system(std::size_t sid) {
 }
 
 void WaveContext::clean() {
-    while (!open_by_g.empty()) {
-        const GEntry& top = open_by_g.top();
+    while (!open_by_g->empty()) {
+        const GEntry& top = open_by_g->top();
         if (top.g == g[top.node] && closed[top.node] == 0U) {
             break;
         }
-        open_by_g.pop();
+        open_by_g->pop();
     }
 }
 
 std::uint64_t WaveContext::min_f() {
-    while (!system_f.empty()) {
-        const SystemEntry entry = system_f.top();
+    while (!system_f->empty()) {
+        const SystemEntry entry = system_f->top();
         clean_system(entry.system);
-        if (queues[entry.system].empty()) {
-            system_f.pop();
+        if ((*queues)[entry.system].empty()) {
+            system_f->pop();
             continue;
         }
-        if (queues[entry.system].top().f != entry.f) {
-            system_f.pop();
+        if ((*queues)[entry.system].top().f != entry.f) {
+            system_f->pop();
             continue;
         }
         return entry.f;
@@ -95,20 +95,20 @@ std::uint64_t WaveContext::min_f() {
 
 std::uint64_t WaveContext::min_g() {
     clean();
-    if (open_by_g.empty()) {
+    if (open_by_g->empty()) {
         return INF_COST;
     }
-    return open_by_g.top().g;
+    return open_by_g->top().g;
 }
 
 bool WaveContext::has_open() {
     clean();
-    return !open_by_g.empty();
+    return !open_by_g->empty();
 }
 
 Generator<WaveEvent> wave_coro(WaveContext& context, std::size_t system) {
     for (;;) {
-        SystemQueue& queue = context.queues[system];
+        SystemQueue& queue = (*context.queues)[system];
         while (!queue.empty()) {
             const QueueEntry& top = queue.top();
             if (top.g == context.g[top.node] && context.closed[top.node] == 0U) {
@@ -141,11 +141,11 @@ Generator<WaveEvent> wave_coro(WaveContext& context, std::size_t system) {
             if (context.map->is_satellite(neighbour)) {
                 continue;
             }
-            if (context.ignored_node[neighbour] != 0U) {
+            if (context.node_ignored(neighbour)) {
                 continue;
             }
             const auto neighbour_system = context.map->system_of(neighbour);
-            if (!neighbour_system || context.ignored_system[*neighbour_system] != 0U) {
+            if (!neighbour_system || context.system_ignored(*neighbour_system)) {
                 continue;
             }
             const Weight weight = edge.weight;
@@ -153,8 +153,12 @@ Generator<WaveEvent> wave_coro(WaveContext& context, std::size_t system) {
                 continue;
             }
             const std::uint64_t candidate = entry.g + weight;
-            if (candidate >= context.g[neighbour]) {
+            if (context.visited(neighbour) && candidate >= context.g[neighbour]) {
                 continue;
+            }
+            if (!context.visited(neighbour)) {
+                context.mark_visited(neighbour);
+                context.closed[neighbour] = 0;
             }
             context.g[neighbour] = candidate;
             context.parent[neighbour] = entry.node;

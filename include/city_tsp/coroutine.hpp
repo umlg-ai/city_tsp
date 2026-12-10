@@ -170,6 +170,9 @@ struct WaveEvent {
 
 /// Shared state of one search direction. The per-system coroutines mutate this
 /// state, while the router inspects the open queues to decide what to wake.
+///
+/// All arrays are owned by a `SearchScratchpad`; the context only stores raw
+/// pointers so a query never copies or clears them.
 struct WaveContext {
     WaveDirection direction = WaveDirection::Forward;
     const Graph* graph = nullptr;
@@ -181,21 +184,32 @@ struct WaveContext {
     /// this once per query so each relaxation is O(1) instead of O(landmarks).
     const std::vector<std::uint64_t>* heuristic_table = nullptr;
 
-    std::vector<std::uint64_t> g;
-    std::vector<std::uint32_t> parent;
-    std::vector<std::uint8_t> closed;
-    std::vector<std::uint8_t> ignored_node;
-    std::vector<std::uint8_t> ignored_system;
-    std::vector<SystemActivity> activity;
-    std::vector<SystemQueue> queues;
-    /// Non-ignored systems. The coordinator scans only these queues instead of
-    /// all solar systems on every decision.
-    std::vector<std::size_t> visible_systems;
-    /// Lazy global heap of the best f value of every system queue.
-    SystemFHeap system_f;
-    std::priority_queue<GEntry, std::vector<GEntry>, GEntryGreater> open_by_g;
+    std::uint64_t* g = nullptr;
+    std::uint32_t* parent = nullptr;
+    std::uint8_t* closed = nullptr;
+    SystemActivity* activity = nullptr;
+    const std::uint32_t* ignored_node = nullptr;
+    const std::uint32_t* ignored_system = nullptr;
+    std::uint32_t* node_stamp = nullptr;
+    std::uint32_t generation = 0;
+
+    std::vector<SystemQueue>* queues = nullptr;
+    SystemFHeap* system_f = nullptr;
+    std::priority_queue<GEntry, std::vector<GEntry>, GEntryGreater>* open_by_g = nullptr;
+
     std::size_t expansions = 0;
     std::size_t wakes = 0;
+
+    [[nodiscard]] bool visited(std::uint32_t node) const noexcept {
+        return node_stamp[node] == generation;
+    }
+    void mark_visited(std::uint32_t node) noexcept { node_stamp[node] = generation; }
+    [[nodiscard]] bool node_ignored(std::uint32_t node) const noexcept {
+        return ignored_node[node] == generation;
+    }
+    [[nodiscard]] bool system_ignored(std::size_t system) const noexcept {
+        return ignored_system[system] == generation;
+    }
 
     [[nodiscard]] std::uint64_t heuristic(std::uint32_t node) const;
     void push(std::uint32_t node, std::uint64_t g_value);

@@ -25,6 +25,14 @@ class Graph {
 public:
     explicit Graph(std::vector<std::string> names);
 
+    /// Rebuilds a graph from already validated parts. Used by the `.smap`
+    /// loader; throws `std::invalid_argument` when the adjacency is asymmetric
+    /// or contains out-of-range nodes.
+    [[nodiscard]] static Graph from_adjacency(
+        std::vector<std::string> names,
+        std::vector<std::vector<Edge>> adjacency,
+        std::vector<NodeKind> kinds);
+
     [[nodiscard]] std::size_t size() const noexcept { return names_.size(); }
     [[nodiscard]] const std::string& name(std::uint32_t v) const;
     [[nodiscard]] Weight weight(std::uint32_t a, std::uint32_t b) const;

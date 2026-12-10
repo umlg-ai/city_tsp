@@ -1,5 +1,7 @@
 #include "city_tsp/map.hpp"
 
+#include "city_tsp/thread_pool.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -30,7 +32,8 @@ RoutingMap::RoutingMap(const Graph& graph, MapOptions options)
       local_pos_(graph.size(), -1),
       gate_index_(graph.size(), -1) {}
 
-RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
+RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options,
+                             StarThreadPool* pool) {
     if (graph.size() == 0U) {
         throw std::invalid_argument("routing map: graph is empty");
     }
@@ -172,8 +175,9 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
         map.systems_.push_back(std::move(info));
     }
 
-    // 5. Local all-pairs shortest paths inside every solar system.
-    for (std::size_t sid = 0; sid < map.systems_.size(); ++sid) {
+    // 5. Local all-pairs shortest paths inside every solar system. Systems are
+    //    independent, so the expensive parts are spread over the pool.
+    const auto compute_local = [&](std::size_t sid) {
         SolarSystemInfo& info = map.systems_[sid];
         const std::size_t m = info.nodes.size();
         info.dist.assign(m, std::vector<std::uint64_t>(m, kInf));
@@ -228,11 +232,22 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
                 }
             }
         }
+    };
+
+    if (pool != nullptr && pool->size() > 1U && map.systems_.size() >= 16U) {
+        pool->run_batch(
+            map.systems_.size(),
+            [&compute_local](unsigned, std::size_t sid) { compute_local(sid); });
+    } else {
+        for (std::size_t sid = 0; sid < map.systems_.size(); ++sid) {
+            compute_local(sid);
+        }
     }
 
     // 6. ALT landmark tables: distance from every relay gate to every node.
-    map.gate_dist_.assign(map.gates_.size(), std::vector<std::uint64_t>(n, kInf));
-    for (std::size_t gi = 0; gi < map.gates_.size(); ++gi) {
+    //    Gate tables dominate cold-start time on large maps, so they are the
+    //    main beneficiary of the worker pool.
+    const auto compute_gate = [&](std::size_t gi) {
         std::vector<std::uint64_t>& dist = map.gate_dist_[gi];
         DistQueue queue;
         dist[map.gates_[gi]] = 0;
@@ -258,6 +273,17 @@ RoutingMap RoutingMap::build(const Graph& graph, const MapOptions& options) {
                     queue.emplace(candidate, v);
                 }
             }
+        }
+    };
+
+    map.gate_dist_.assign(map.gates_.size(), std::vector<std::uint64_t>(n, kInf));
+    if (pool != nullptr && pool->size() > 1U && map.gates_.size() >= 8U) {
+        pool->run_batch(
+            map.gates_.size(),
+            [&compute_gate](unsigned, std::size_t gi) { compute_gate(gi); });
+    } else {
+        for (std::size_t gi = 0; gi < map.gates_.size(); ++gi) {
+            compute_gate(gi);
         }
     }
 
